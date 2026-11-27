@@ -4,3 +4,4 @@ __pycache__/
 exports/
 test.py
 runs/
+*.log

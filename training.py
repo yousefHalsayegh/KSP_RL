@@ -192,7 +192,7 @@ def collect_rollout(agent, workers, executor, steps, on_step=None, *, worker_tim
 			worker = workers[i]
 			request = request_dir / f"restart-worker-{worker['index']}.request"
 			manual = scan and request.is_file()
-			if (not manual and (future.done() or now < deadline)):
+			if not manual and (future.done() or now < deadline):
 				continue
 			if worker.get("process") is None:
 				raise RuntimeError(f"Worker {worker['index']} needs a restart but --reuse-games supplied no owned process. Launch under trainer supervision for automatic restart.")
@@ -204,7 +204,7 @@ def collect_rollout(agent, workers, executor, steps, on_step=None, *, worker_tim
 			worker = workers[i]
 			offline.add(i)
 			worker["offline"] = True
-			tqdm.write(f"Worker {worker['index']} offline: {operation} restart requested (manual={manual}, elapsed={now-deadline+worker_timeout:.1f}s) at slot {t+1}/{steps}")
+			tqdm.write(f"Worker {worker['index']} offline: {operation} restart requested (manual={manual}, elapsed={now - deadline + worker_timeout:.1f}s) at slot {t + 1}/{steps}")
 			process = worker.get("process")
 			if process is not None and process.poll() is None:
 				process.terminate()

@@ -143,7 +143,7 @@ def step_worker(worker, action):
 	return final_state, float(reward), bool(terminated), bool(truncated), info, following_state
 
 
-def collect_rollout(agent, workers, executor, steps, on_step=None):
+def collect_rollout(agent, workers, executor, steps, on_step=None, *, worker_timeout=120.0):
 	count = len(workers)
 	size = agent.observation_size
 	actions = agent.log_std.numel()
@@ -159,6 +159,12 @@ def collect_rollout(agent, workers, executor, steps, on_step=None):
 	}
 	agent.eval()
 	pending = {}
+	offline = set()
+
+	def schedule(i, t, operation, function, *args):
+		deadline = time.monotonic() + worker_timeout
+		future = executor.submit(function, *args)
+		pending[future] = (i, t, operation, deadline)
 
 	def submit(i, t):
 		worker = workers[i]
@@ -169,18 +175,49 @@ def collect_rollout(agent, workers, executor, steps, on_step=None):
 		rollout["values"][t, i] = decision["value"]
 		if t > 0 and np.isnan(rollout["next_values"][t - 1, i]):
 			rollout["next_values"][t - 1, i] = decision["value"]
-		future = executor.submit(step_worker, worker, decision["action"])
-		pending[future] = (i, t)
+		schedule(i, t, "step/reset", step_worker, worker, decision["action"])
 
 	for i, worker in enumerate(workers):
-		worker["client"].resume_collection()
-		submit(i, 0)
+		schedule(i, 0, "resume", worker["client"].resume_collection)
 
+	request_dir = Path(__file__).resolve().parent
+	next_scan = 0.0
 	while pending:
-		ready, _ = wait(pending, return_when=FIRST_COMPLETED)
+		ready, _ = wait(pending, return_when=FIRST_COMPLETED, timeout=min(1.0, worker_timeout))
+		now = time.monotonic()
+		scan = now >= next_scan
+		if scan:
+			next_scan = now + 0.5
+		for future, (i, t, operation, deadline) in list(pending.items()):
+			worker = workers[i]
+			request = request_dir / f"restart-worker-{worker['index']}.request"
+			manual = scan and request.is_file()
+			if (not manual and (future.done() or now < deadline)):
+				continue
+			if worker.get("process") is None:
+				raise RuntimeError(f"Worker {worker['index']} needs a restart but --reuse-games supplied no owned process. Launch under trainer supervision for automatic restart.")
+			ready.discard(future)
+			if manual:
+				request.unlink(missing_ok=True)
+			del pending[future]
+			worker["old_future"] = future
+			worker = workers[i]
+			offline.add(i)
+			worker["offline"] = True
+			tqdm.write(f"Worker {worker['index']} offline: {operation} restart requested (manual={manual}, elapsed={now-deadline+worker_timeout:.1f}s) at slot {t+1}/{steps}")
+			process = worker.get("process")
+			if process is not None and process.poll() is None:
+				process.terminate()
 		rewards, infos, finished = [], [], []
 		for future in ready:
-			i, t = pending.pop(future)
+			i, t, operation, _ = pending.pop(future)
+			if operation == "resume":
+				future.result()
+				submit(i, 0)
+				continue
+			if operation == "pause":
+				future.result()
+				continue
 			worker = workers[i]
 			final_state, reward, terminated, truncated, info, following_state = future.result()
 			rollout["rewards"][t, i] = reward
@@ -209,11 +246,16 @@ def collect_rollout(agent, workers, executor, steps, on_step=None):
 			else:
 				# Its rollout is complete. Hold this game at the update boundary
 				# while other workers finish collecting their own quotas.
-				worker["connection"].krpc.paused = True
+				schedule(i, t, "pause", setattr, worker["connection"].krpc, "paused", True)
 
-		if on_step is not None:
+		if on_step is not None and len(rewards) > 0:
 			on_step(np.asarray(rewards, dtype=np.float32), infos, finished)
 
+	if offline:
+		keep = [i for i in range(count) if i not in offline]
+		if not keep:
+			return None
+		rollout = {key: array[:, keep] for key, array in rollout.items()}
 	return rollout
 
 
@@ -267,7 +309,7 @@ def save_checkpoint(path, agent, env, args, counters, wandb_metadata, curriculum
 	temporary.replace(path)
 
 
-def train(args, workers):
+def train(args, workers, relaunch=None):
 	"""Train one policy; connections remain owned by the launcher."""
 	if not workers:
 		raise ValueError("At least one connected worker is required.")
@@ -308,19 +350,27 @@ def train(args, workers):
 			for worker in workers:
 				if not hasattr(worker["connection"], "checkpoint_control"):
 					raise RuntimeError(f"Worker {worker['index']} has no CheckpointControl service. Install the checkpoint hook DLL and restart KSP.")
+			print(f"Episode starts: {'launchpad' if args.curriculum_dir is None else args.curriculum_dir}", flush=True)
 			curriculum = AltitudeCurriculum(args.curriculum_dir, pad_workers=(0, 1), window=10)
 			if "curriculum" in saved:
 				curriculum.restore(saved["curriculum"])
 
-		for worker in workers:
+		def bind(worker):
 			worker["curriculum"] = curriculum
 			client = worker.get("client")
 			if client is None:
-				client = KSPClient(connection=worker["connection"], recovery_save="kerbal1_pad" if curriculum is not None else None)
+				started = time.monotonic()
+				print(f"[startup] Worker {worker['index']}: binding client", flush=True)
+				client = KSPClient(connection=worker["connection"], recovery_save="kerbal1_pad")
+				print(f"[startup] Worker {worker['index']}: bound in {time.monotonic() - started:.1f}s", flush=True)
 				worker["client"] = client
 			worker["env"] = KSPEnvironment(client, task="orbit", episode_seconds=args.episode_seconds)
 			worker["state"] = reset_worker(worker)
 			worker["episode_return"], worker["episode_steps"] = 0.0, 0
+
+		registry = workers
+		for worker in workers:
+			bind(worker)
 
 		env = workers[0]["env"]
 		args.environment = env.reward_configuration()
@@ -373,6 +423,17 @@ def train(args, workers):
 		print(f"Shared {agent.device} policy; {samples_per_update} transitions per update.")
 		with ThreadPoolExecutor(max_workers=len(workers)) as executor, tqdm(total=args.updates * samples_per_update, desc="Collecting", unit="transition") as progress:
 			for update_index in range(start_update, start_update + args.updates):
+				for slot, old in enumerate(registry):
+					if not old.get("offline") or not old["old_future"].done():
+						continue
+					old["process"].wait(timeout=10)
+					new = relaunch(old["index"])
+					registry[slot] = new
+					bind(new)
+					tqdm.write(f"Worker {new['index']} restarted and ready.")
+				workers = [w for w in registry if not w.get("offline")]
+				if not workers:
+					raise RuntimeError("No live workers and retired collection calls have not exited.")
 				collection_start = time.perf_counter()
 				finished_episodes = []
 
@@ -409,11 +470,13 @@ def train(args, workers):
 						run.log(log, step=total_steps + wandb_offset)
 					progress.update(len(rewards))
 
-				rollout = collect_rollout(agent, workers, executor, args.rollout_steps, on_step)
+				rollout = collect_rollout(agent, workers, executor, args.rollout_steps, on_step, worker_timeout=args.worker_timeout)
+				workers = [worker for worker in workers if not worker.get("offline")]
+				if rollout is None:
+					continue
+				samples_per_update = rollout["rewards"].size
 				collection_seconds = time.perf_counter() - collection_start
 				try:
-					for worker in workers:
-						worker["connection"].krpc.paused = True
 					progress.set_description("Updating PPO")
 					if agent.device.type == "cuda":
 						torch.cuda.synchronize(agent.device)
@@ -464,7 +527,7 @@ def train(args, workers):
 		tqdm.write("Interrupted; the latest completed-update checkpoint is preserved.")
 	finally:
 		for worker in workers:
-			if worker.get("client") is not None:
+			if worker.get("client") is not None and not worker.get("offline"):
 				try:
 					worker["connection"].krpc.paused = True
 				except Exception as error:

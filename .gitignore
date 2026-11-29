@@ -5,3 +5,4 @@ exports/
 test.py
 runs/
 *.log
+training_stall.log

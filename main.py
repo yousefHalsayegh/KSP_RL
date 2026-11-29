@@ -3,6 +3,8 @@ import ctypes
 import faulthandler
 import subprocess
 import time
+import traceback
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 from pathlib import Path
@@ -97,12 +99,12 @@ def position_windows(workers, args):
 		print(f"Positioned worker {index} at ({x}, {y})")
 
 
-def launch_games(args, workers):
+def launch_games(args, workers, indices=None):
 	executable = Path(args.ksp).expanduser().resolve()
 	if not args.reuse_games and not executable.is_file():
 		raise FileNotFoundError(f"KSP executable not found: {executable}")
 
-	for index in range(args.instances):
+	for index in (range(args.instances) if indices is None else indices):
 		started = time.monotonic()
 		worker = {"index": index, "process": None}
 		pad_save = None
@@ -221,9 +223,10 @@ def main():
 
 	parser = argparse.ArgumentParser(description="Launch KSP training instances.")
 	parser.add_argument("--ksp", required=True, help="Path to KSP_x64.exe")
+	parser.add_argument("--worker-timeout", type=float, default=120.0, help="Wall seconds for one collection operation before recycling its game.")
 	parser.add_argument("--instances", type=int, default=2)
-	parser.add_argument("--width", type=int, default=100)
-	parser.add_argument("--height", type=int, default=100)
+	parser.add_argument("--width", type=int, default=300)
+	parser.add_argument("--height", type=int, default=300)
 	parser.add_argument("--startup-timeout", type=float, default=240.0)
 	parser.add_argument("--base-rpc-port", type=int, default=50000)
 	parser.add_argument("--connection-timeout", type=float, default=900.0)
@@ -253,7 +256,17 @@ def main():
 	parser.add_argument("--ksp-save-name", help="Folder under KSP/saves containing the current quicksave.sfs.")
 	args = parser.parse_args()
 
-	if min(args.instances, args.width, args.height, args.startup_timeout) <= 0:
+	original_showwarning = warnings.showwarning
+	warnings.filterwarnings("once", message="Mean of empty slice", category=RuntimeWarning)
+
+	def show_warning(message, category, filename, lineno, file=None, line=None):
+		if str(message).startswith("Mean of empty slice"):
+			traceback.print_stack(limit=12, file=file)
+		original_showwarning(message, category, filename, lineno, file, line)
+
+	warnings.showwarning = show_warning
+
+	if min(args.instances, args.width, args.height, args.startup_timeout, args.worker_timeout) <= 0:
 		parser.error("Instance count, dimensions and timeout must be positive.")
 
 	workers = []
@@ -264,12 +277,22 @@ def main():
 	try:
 		launch_games(args, workers)
 
-		train(args, workers)
+		def relaunch(index):
+			replacement = []
+			try:
+				launch_games(args, replacement, [index])
+				return replacement[0]
+			except BaseException:
+				if replacement and replacement[0].get("process") is not None:
+					replacement[0]["process"].kill()
+				raise
+
+		train(args, workers, relaunch)
 
 	finally:
 		for worker in workers:
 			connection = worker.get("connection")
-			if connection is not None:
+			if connection is not None and not worker.get("offline"):
 				try:
 					connection.krpc.paused = False
 				finally:

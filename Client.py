@@ -16,11 +16,13 @@ class CheckpointMismatch(RuntimeError):
 class KSPClient:
 	PROPELLANT_NAMES = {"liquid_fuel": "LiquidFuel", "oxidizer": "Oxidizer", "solid_fuel": "SolidFuel", "monopropellant": "MonoPropellant"}
 
-	def __init__(self, name="KSP Client", connection=None, *, recovery_save="kerbal1_pad"):
+	def __init__(self, name="KSP Client", connection=None, *, recovery_save="kerbal1_pad", defer_bind=False):
 		self.conn = connection if connection is not None else krpc.connect(name=name)
 		self.sc = self.conn.space_center
 		self.telemetry = {}
 		self._checkpoint_pause = None
+		if defer_bind:
+			return
 
 		try:
 			self._bind_vessel()
@@ -179,6 +181,9 @@ class KSPClient:
 		if before <= 0:
 			return None
 		self._clear_stage_streams()
+		if self._checkpoint_pause is not None:
+			self.conn.checkpoint_control.release(self._checkpoint_pause)
+			self._checkpoint_pause = None
 		self.control.activate_next_stage()
 		after = self.control.current_stage
 		return before - 1 if after < before else None
@@ -259,7 +264,8 @@ class KSPClient:
 		return observation
 
 	def step(self, throttle, pitch, yaw=0, roll=0, duration=0.2, manual=True):
-		start_ut = self.sc.ut
+		ut_stream = self.telemetry["ut"]
+		start_ut = float(ut_stream())
 		deadline = time.monotonic() + 5.0
 		if manual:
 			self.apply_controls(throttle, pitch, yaw, roll)
@@ -271,13 +277,13 @@ class KSPClient:
 			self.conn.checkpoint_control.release(self._checkpoint_pause)
 			self._checkpoint_pause = None
 
-		while self.sc.ut - start_ut < duration:
+		while float(ut_stream()) - start_ut < duration:
 			if time.monotonic() >= deadline:
 				raise TimeoutError("Game time stopped advancing.")
 			time.sleep(0.01)
 
 		observation = self.read_observation()
-		end_ut = self.sc.ut
+		end_ut = float(observation["ut"])
 		observation["ut"] = end_ut
 		observation["dt"] = end_ut - start_ut
 		return observation

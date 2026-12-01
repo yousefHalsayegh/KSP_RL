@@ -18,13 +18,15 @@ from client import KSPClient
 from environment import KSPEnvironment
 from training import train
 
-user32 = ctypes.WinDLL("user32", use_last_error=True)
-WindowCallback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-
-user32.EnumWindows.argtypes = [WindowCallback, wintypes.LPARAM]
-user32.IsWindowVisible.argtypes = [wintypes.HWND]
-user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+def initialize_windows_api():
+    global user32, WindowCallback
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    WindowCallback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    
+    user32.EnumWindows.argtypes = [WindowCallback, wintypes.LPARAM]
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
 
 
 def connect_games(workers, args):
@@ -99,12 +101,12 @@ def position_windows(workers, args):
 		print(f"Positioned worker {index} at ({x}, {y})")
 
 
-def launch_games(args, workers, indices=None):
+def launch_games(args, workers):
 	executable = Path(args.ksp).expanduser().resolve()
 	if not args.reuse_games and not executable.is_file():
 		raise FileNotFoundError(f"KSP executable not found: {executable}")
 
-	for index in range(args.instances) if indices is None else indices:
+	for index in range(args.instances):
 		started = time.monotonic()
 		worker = {"index": index, "process": None}
 		pad_save = None
@@ -216,14 +218,13 @@ def wait_for_flights(workers, timeout=120.0):
 
 def main():
 	global _stack_log
-	log_path = Path(__file__).resolve().with_name("runs/training_stall.log")
+	log_path = Path(__file__).resolve().with_name("training_stall.log")
 	_stack_log = log_path.open("a", encoding="utf-8", buffering=1)
 	print("\n=== KSP trainer started ===", file=_stack_log, flush=True)
 	faulthandler.dump_traceback_later(60, repeat=True, file=_stack_log)
 
 	parser = argparse.ArgumentParser(description="Launch KSP training instances.")
-	parser.add_argument("--ksp", required=True, help="Path to KSP_x64.exe")
-	parser.add_argument("--worker-timeout", type=float, default=120.0, help="Wall seconds for one collection operation before recycling its game.")
+	parser.add_argument("--ksp", help="Path to KSP_x64.exe")
 	parser.add_argument("--instances", type=int, default=2)
 	parser.add_argument("--width", type=int, default=300)
 	parser.add_argument("--height", type=int, default=300)
@@ -254,7 +255,22 @@ def main():
 	parser.add_argument("--reuse-games", action="store_true")
 	parser.add_argument("--curriculum-dir", type=Path, default=None, help="Enable the altitude curriculum and store its flight saves and logs here.")
 	parser.add_argument("--ksp-save-name", help="Folder under KSP/saves containing the current quicksave.sfs.")
+	parser.add_argument("--sim-workers", type=int, default=0)
+	parser.add_argument("--calibration", type=Path, default=Path("runs/calibration"))
+	parser.add_argument("--ksp-checks", action="store_true")
+	parser.add_argument("--real-ascent", action="store_true")
 	args = parser.parse_args()
+
+	if args.sim_workers < 0 or (args.sim_workers and args.real_ascent):
+		parser.error("Choose a positive sim worker count or --real-ascent.")
+	if args.sim_workers or args.real_ascent:
+		from training import train_ascent
+		if args.checkpoint == "ppo_parallel.pt":
+			args.checkpoint = "ppo_ascent.pt"
+		train_ascent(args)
+		return
+	if not args.ksp:
+		parser.error("--ksp is required for the KSP launcher.")
 
 	original_showwarning = warnings.showwarning
 	warnings.filterwarnings("once", message="Mean of empty slice", category=RuntimeWarning)
@@ -266,9 +282,10 @@ def main():
 
 	warnings.showwarning = show_warning
 
-	if min(args.instances, args.width, args.height, args.startup_timeout, args.worker_timeout) <= 0:
+	if min(args.instances, args.width, args.height, args.startup_timeout) <= 0:
 		parser.error("Instance count, dimensions and timeout must be positive.")
 
+	initialize_windows_api()
 	workers = []
 	if args.curriculum_dir is not None:
 		repo_dir = Path(__file__).resolve().parent
@@ -277,22 +294,12 @@ def main():
 	try:
 		launch_games(args, workers)
 
-		def relaunch(index):
-			replacement = []
-			try:
-				launch_games(args, replacement, [index])
-				return replacement[0]
-			except BaseException:
-				if replacement and replacement[0].get("process") is not None:
-					replacement[0]["process"].kill()
-				raise
-
-		train(args, workers, relaunch)
+		train(args, workers)
 
 	finally:
 		for worker in workers:
 			connection = worker.get("connection")
-			if connection is not None and not worker.get("offline"):
+			if connection is not None:
 				try:
 					connection.krpc.paused = False
 				finally:

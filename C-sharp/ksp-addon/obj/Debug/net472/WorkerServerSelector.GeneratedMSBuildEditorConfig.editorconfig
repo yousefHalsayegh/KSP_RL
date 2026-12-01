@@ -1,6 +1,6 @@
 is_global = true
 build_property.RootNamespace = WorkerServerSelector
-build_property.ProjectDir = c:\Users\Yoyo\Documents\GitHub\KSP_RL\C-sharp\ksp-addon\
+build_property.ProjectDir = C:\Users\Yoyo\Documents\GitHub\KSP_RL\C-sharp\ksp-addon\
 build_property.EnableComHosting = 
 build_property.EnableGeneratedComInterfaceComImportInterop = 
 build_property.CsWinRTUseWindowsUIXamlProjections = false

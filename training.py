@@ -16,6 +16,47 @@ from curriculum import AltitudeCurriculum
 from environment import KSPEnvironment
 
 
+def bind_worker_client(worker, *, recover_to_pad, timeout=45.0):
+	connection = worker["connection"]
+	sc = connection.space_center
+	connection.krpc.paused = False
+
+	deadline = time.monotonic() + timeout
+	pad_requested = False
+	last_error = None
+
+	while time.monotonic() < deadline:
+		try:
+			# After requesting the pad, wait for that flight before binding.
+			if pad_requested:
+				vessel = sc.active_vessel
+				if vessel is None or vessel.situation != sc.VesselSituation.pre_launch:
+					time.sleep(0.1)
+					continue
+
+			client = KSPClient(connection=connection)
+
+		except connection.krpc.ObjectDestroyedException as exc:
+			last_error = exc
+		except RuntimeError as exc:
+			if not any(message in str(exc) for message in ("The vessel has no parts.", "No active vessel yet.")):
+				raise
+			last_error = exc
+		else:
+			if pad_requested:
+				tqdm.write(f"Worker {worker['index']}: rebound on the launchpad.")
+			return client
+
+		if recover_to_pad and not pad_requested:
+			tqdm.write(f"Worker {worker['index']}: loading kerbal1_pad on the existing connection.")
+			sc.load("kerbal1_pad")
+			pad_requested = True
+
+		time.sleep(0.1)
+
+	raise TimeoutError(f"Worker {worker['index']}: could not bind a usable vessel (pad load requested={pad_requested}).") from last_error
+
+
 def restore_training_state(agent, checkpoint, observation_names, expand_observations=False):
 	loader = getattr(agent, "load_training_state", None)
 	if loader is not None:
@@ -50,9 +91,7 @@ def record_curriculum_step(worker, reward, terminated, truncated, info):
 
 		def capture(name, destination):
 			metadata = env.checkpoint_metadata()
-			expected = metadata["expected"]
-			expected["velocity"] = [float(value) for value in observation["velocity"]]
-			worker["client"].capture_named_save(name, destination, save_dir=worker["save_dir"], sampled_ut=expected["ut"], expected=expected)
+			worker["client"].capture_named_save(name, destination, save_dir=worker["save_dir"], sampled_ut=metadata["expected"]["ut"])
 			return metadata
 
 		curriculum.observe(flight, altitude=float(observation["altitude"]), viable=viable, episode_return=episode_return, capture=capture)
@@ -64,12 +103,12 @@ def record_curriculum_step(worker, reward, terminated, truncated, info):
 
 
 def reset_worker(worker):
+	worker["connection"].krpc.paused = False
 	client = worker["client"]
 	env = worker["env"]
 	curriculum = worker.get("curriculum")
 
 	if curriculum is None:
-		client.resume_collection()
 		state = env.reset()
 		client.manual_control()
 	else:
@@ -102,7 +141,7 @@ def reset_worker(worker):
 							temporary.unlink(missing_ok=True)
 
 					metadata = flight.start["metadata"]
-					observation = client.load_named_save(name, expected=metadata["expected"], save_path=local_save)
+					observation = client.load_named_save(name, expected=metadata["expected"])
 					state = env.reset_from_observation(observation, metadata)
 
 				if not np.all(np.isfinite(state)):
@@ -143,7 +182,7 @@ def step_worker(worker, action):
 	return final_state, float(reward), bool(terminated), bool(truncated), info, following_state
 
 
-def collect_rollout(agent, workers, executor, steps, on_step=None, *, worker_timeout=120.0):
+def collect_rollout(agent, workers, executor, steps, on_step=None):
 	count = len(workers)
 	size = agent.observation_size
 	actions = agent.log_std.numel()
@@ -159,12 +198,6 @@ def collect_rollout(agent, workers, executor, steps, on_step=None, *, worker_tim
 	}
 	agent.eval()
 	pending = {}
-	offline = set()
-
-	def schedule(i, t, operation, function, *args):
-		deadline = time.monotonic() + worker_timeout
-		future = executor.submit(function, *args)
-		pending[future] = (i, t, operation, deadline)
 
 	def submit(i, t):
 		worker = workers[i]
@@ -175,49 +208,18 @@ def collect_rollout(agent, workers, executor, steps, on_step=None, *, worker_tim
 		rollout["values"][t, i] = decision["value"]
 		if t > 0 and np.isnan(rollout["next_values"][t - 1, i]):
 			rollout["next_values"][t - 1, i] = decision["value"]
-		schedule(i, t, "step/reset", step_worker, worker, decision["action"])
+		future = executor.submit(step_worker, worker, decision["action"])
+		pending[future] = (i, t)
 
 	for i, worker in enumerate(workers):
-		schedule(i, 0, "resume", worker["client"].resume_collection)
+		worker["connection"].krpc.paused = False
+		submit(i, 0)
 
-	request_dir = Path(__file__).resolve().parent
-	next_scan = 0.0
 	while pending:
-		ready, _ = wait(pending, return_when=FIRST_COMPLETED, timeout=min(1.0, worker_timeout))
-		now = time.monotonic()
-		scan = now >= next_scan
-		if scan:
-			next_scan = now + 0.5
-		for future, (i, t, operation, deadline) in list(pending.items()):
-			worker = workers[i]
-			request = request_dir / f"restart-worker-{worker['index']}.request"
-			manual = scan and request.is_file()
-			if not manual and (future.done() or now < deadline):
-				continue
-			if worker.get("process") is None:
-				raise RuntimeError(f"Worker {worker['index']} needs a restart but --reuse-games supplied no owned process. Launch under trainer supervision for automatic restart.")
-			ready.discard(future)
-			if manual:
-				request.unlink(missing_ok=True)
-			del pending[future]
-			worker["old_future"] = future
-			worker = workers[i]
-			offline.add(i)
-			worker["offline"] = True
-			tqdm.write(f"Worker {worker['index']} offline: {operation} restart requested (manual={manual}, elapsed={now - deadline + worker_timeout:.1f}s) at slot {t + 1}/{steps}")
-			process = worker.get("process")
-			if process is not None and process.poll() is None:
-				process.terminate()
+		ready, _ = wait(pending, return_when=FIRST_COMPLETED)
 		rewards, infos, finished = [], [], []
 		for future in ready:
-			i, t, operation, _ = pending.pop(future)
-			if operation == "resume":
-				future.result()
-				submit(i, 0)
-				continue
-			if operation == "pause":
-				future.result()
-				continue
+			i, t = pending.pop(future)
 			worker = workers[i]
 			final_state, reward, terminated, truncated, info, following_state = future.result()
 			rollout["rewards"][t, i] = reward
@@ -246,16 +248,11 @@ def collect_rollout(agent, workers, executor, steps, on_step=None, *, worker_tim
 			else:
 				# Its rollout is complete. Hold this game at the update boundary
 				# while other workers finish collecting their own quotas.
-				schedule(i, t, "pause", setattr, worker["connection"].krpc, "paused", True)
+				worker["connection"].krpc.paused = True
 
-		if on_step is not None and len(rewards) > 0:
+		if on_step is not None:
 			on_step(np.asarray(rewards, dtype=np.float32), infos, finished)
 
-	if offline:
-		keep = [i for i in range(count) if i not in offline]
-		if not keep:
-			return None
-		rollout = {key: array[:, keep] for key, array in rollout.items()}
 	return rollout
 
 
@@ -309,7 +306,7 @@ def save_checkpoint(path, agent, env, args, counters, wandb_metadata, curriculum
 	temporary.replace(path)
 
 
-def train(args, workers, relaunch=None):
+def train(args, workers):
 	"""Train one policy; connections remain owned by the launcher."""
 	if not workers:
 		raise ValueError("At least one connected worker is required.")
@@ -347,30 +344,20 @@ def train(args, workers, relaunch=None):
 	curriculum = None
 	try:
 		if args.curriculum_dir is not None:
-			for worker in workers:
-				if not hasattr(worker["connection"], "checkpoint_control"):
-					raise RuntimeError(f"Worker {worker['index']} has no CheckpointControl service. Install the checkpoint hook DLL and restart KSP.")
-			print(f"Episode starts: {'launchpad' if args.curriculum_dir is None else args.curriculum_dir}", flush=True)
 			curriculum = AltitudeCurriculum(args.curriculum_dir, pad_workers=(0, 1), window=10)
 			if "curriculum" in saved:
 				curriculum.restore(saved["curriculum"])
 
-		def bind(worker):
+		for worker in workers:
 			worker["curriculum"] = curriculum
 			client = worker.get("client")
 			if client is None:
-				started = time.monotonic()
-				print(f"[startup] Worker {worker['index']}: binding client", flush=True)
-				client = KSPClient(connection=worker["connection"], recovery_save="kerbal1_pad")
-				print(f"[startup] Worker {worker['index']}: bound in {time.monotonic() - started:.1f}s", flush=True)
+				client = KSPClient(connection=worker["connection"])
 				worker["client"] = client
+			worker["connection"].krpc.paused = False
 			worker["env"] = KSPEnvironment(client, task="orbit", episode_seconds=args.episode_seconds)
 			worker["state"] = reset_worker(worker)
 			worker["episode_return"], worker["episode_steps"] = 0.0, 0
-
-		registry = workers
-		for worker in workers:
-			bind(worker)
 
 		env = workers[0]["env"]
 		args.environment = env.reward_configuration()
@@ -423,17 +410,6 @@ def train(args, workers, relaunch=None):
 		print(f"Shared {agent.device} policy; {samples_per_update} transitions per update.")
 		with ThreadPoolExecutor(max_workers=len(workers)) as executor, tqdm(total=args.updates * samples_per_update, desc="Collecting", unit="transition") as progress:
 			for update_index in range(start_update, start_update + args.updates):
-				for slot, old in enumerate(registry):
-					if not old.get("offline") or not old["old_future"].done():
-						continue
-					old["process"].wait(timeout=10)
-					new = relaunch(old["index"])
-					registry[slot] = new
-					bind(new)
-					tqdm.write(f"Worker {new['index']} restarted and ready.")
-				workers = [w for w in registry if not w.get("offline")]
-				if not workers:
-					raise RuntimeError("No live workers and retired collection calls have not exited.")
 				collection_start = time.perf_counter()
 				finished_episodes = []
 
@@ -470,13 +446,11 @@ def train(args, workers, relaunch=None):
 						run.log(log, step=total_steps + wandb_offset)
 					progress.update(len(rewards))
 
-				rollout = collect_rollout(agent, workers, executor, args.rollout_steps, on_step, worker_timeout=args.worker_timeout)
-				workers = [worker for worker in workers if not worker.get("offline")]
-				if rollout is None:
-					continue
-				samples_per_update = rollout["rewards"].size
+				rollout = collect_rollout(agent, workers, executor, args.rollout_steps, on_step)
 				collection_seconds = time.perf_counter() - collection_start
 				try:
+					for worker in workers:
+						worker["connection"].krpc.paused = True
 					progress.set_description("Updating PPO")
 					if agent.device.type == "cuda":
 						torch.cuda.synchronize(agent.device)
@@ -521,20 +495,342 @@ def train(args, workers, relaunch=None):
 						wandb_offset += 1
 					tqdm.write(f"Update {update_index + 1}: samples={samples_per_update} | collection={collection_seconds:.1f}s | update={update_seconds:.2f}s")
 				finally:
+					for worker in workers:
+						worker["connection"].krpc.paused = False
 					progress.set_description("Collecting")
 		completed = True
 	except KeyboardInterrupt:
 		tqdm.write("Interrupted; the latest completed-update checkpoint is preserved.")
 	finally:
 		for worker in workers:
-			if worker.get("client") is not None and not worker.get("offline"):
-				try:
-					worker["connection"].krpc.paused = True
-				except Exception as error:
-					tqdm.write(f"Worker {worker['index']} could not pause during cleanup: {error}")
-		try:
-			if run is not None:
-				run.finish(exit_code=0 if completed else 1)
-		finally:
-			if curriculum is not None:
-				curriculum.close()
+			client = worker.get("client")
+			if client is None:
+				client = bind_worker_client(worker, recover_to_pad=args.curriculum_dir is not None)
+				worker["client"] = client
+		if run is not None:
+			run.finish(exit_code=0 if completed else 1)
+		if curriculum is not None:
+			curriculum.close()
+
+
+# Batched ascent collection and KSP transfer.
+import json
+import os
+
+from flight_sim.simulator import Batch, Task, DT, FIELDS, LEVELS, NAMES, manual_model, real_axes, surface
+from flight_sim.manual_response import body_rate
+
+
+class Real(Task):
+    def __init__(self, args):
+        import krpc
+        from client import KSPClient
+        super().__init__(1)
+        self.save = "kerbal1_pad"
+        self.conn = krpc.connect(name="Ascent PPO", rpc_port=args.base_rpc_port, stream_port=args.base_rpc_port+1)
+        try:
+            self.client = KSPClient(connection=self.conn, recovery_save=self.save)
+        except BaseException:
+            self.conn.close()
+            raise
+        self.trace = None
+
+    def raw(self):
+        return np.r_[[self.obs[k] for k in FIELDS], *real_axes(self.obs,self.north)][None,:]
+
+    def reset(self, mask):
+        self.conn.krpc.paused = False
+        self.obs = self.client.load_named_save(self.save)
+        if self.obs["stage"] != 6 or self.client.vessel.name != "Kerbal 1":
+            raise ValueError("Expected a full Kerbal 1 on the launchpad")
+        self.client.manual_control()
+        self.north=surface(self.obs)[1]
+        self.reset_task(mask, self.raw()[:,0])
+        self.airborne = False
+        return self.encode(self.raw())
+
+    def step(self, actions):
+        c = self.client
+        throttle, controls, fire = self.controls(actions)
+        ut = c.sc.ut
+        if self.trace is not None:
+            self.trace.append(dict(type="command", ut=ut, throttle=float(throttle[0]),
+                                   manual_inputs=controls[0].tolist(), stage_requested=bool(fire[0]), direction_surface=None))
+        try:
+            if fire[0] and self.obs["stage"] > 0:
+                c.activate_next_stage()
+            self.obs = c.step(float(throttle[0]), *map(float,controls[0]), duration=DT, manual=True)
+        except (RuntimeError, self.conn.krpc.ObjectDestroyedException):
+            if c.vessel_exists():
+                raise
+            return self.finish(self.raw(), DT, np.array([True]))
+        if self.trace is not None:
+            self.trace.append(dict(type="sample", telemetry=self.sample()))
+        situation = self.obs["situation"].name
+        ground = situation in ("landed", "splashed", "pre_launch")
+        failed = self.obs["mass"] <= 0 or (ground and self.airborne)
+        self.airborne |= not ground
+        return self.finish(self.raw(), max(0, self.obs["dt"]), np.array([failed]))
+
+    def sample(self):
+        return {k:self.obs[k] for k in (*FIELDS,"ut","mass","apoapsis","thrust","rotation","position","velocity","angular_velocity")}
+
+    def close(self):
+        try:
+            self.conn.krpc.paused = True
+        finally:
+            self.conn.close()
+
+
+def score_ascent_response(path,model,scales):
+    with path.open() as f:
+        rows=[json.loads(line) for line in f]
+    samples=[r["telemetry"] for r in rows if r["type"]=="sample"]
+    # Replay issued inputs at their actual times. Compare signed body rates
+    # only during the powered stack for which this response was measured.
+    events=sorted([(s["ut"],0,s) for s in samples]+[(r["ut"],1,r) for r in rows if r["type"]=="command"],
+                  key=lambda item:item[:2])
+    active=False
+    previous=events[0][0]
+    control=np.zeros(3)
+    d=np.asarray(model["damping"])
+    err=np.zeros(len(scales))
+    duration=0.
+    elapsed=0.
+    for t,command,row in events:
+        dt=t-previous
+        previous=t
+        if active:
+            drive=(control@np.asarray(model["gain"]))*scales[:,None]+model["bias"]
+            pred=pred*np.exp(-d*dt)+drive*(-np.expm1(-d*dt)/d)
+            elapsed+=dt
+        if command:
+            control=np.asarray(row["manual_inputs"])
+        elif row["stage"]==5:
+            actual=body_rate(row)
+            if active:
+                err+=elapsed*np.square(pred-actual).sum(axis=1)
+                duration+=elapsed
+            else:
+                pred=np.tile(actual,(len(scales),1))
+            elapsed=0.
+            active=True
+        else:
+            active=False
+    return err/duration if duration>0 else None
+
+
+def tune(folder,model):
+    scales=np.array([1.,.8,.9,1.1,1.25])
+    scores=[score_ascent_response(folder/f"trial_{i}.jsonl",model,scales) for i in range(3)]
+    if any(s is None for s in scores):
+        return model
+    training=np.mean(scores[:2],axis=0)
+    i=int(np.argmin(training))
+    accepted=bool(training[i]<training[0] and scores[2][i]<scores[2][0])
+    (folder/"fit.json").write_text(json.dumps(dict(scale=float(scales[i]),accepted=accepted,
+        heldout_before=float(scores[2][0]),heldout_after=float(scores[2][i])),indent=2))
+    if accepted:
+        return {**model,"gain":(np.asarray(model["gain"])*scales[i]).tolist()}
+    return model
+
+
+def save_ascent(path, agent, update, steps, level, model, wandb_metadata):
+    tmp = path.with_suffix(".tmp")
+    torch.save(dict(model=agent.state_dict(), optimizer=agent.optimizer.state_dict(),
+                    contract="ascent_manual_v1", dynamics=model, wandb=wandb_metadata, update=update, steps=steps, level=level), tmp)
+    os.replace(tmp, path)
+
+
+@torch.no_grad()
+def sample(agent, obs, noise=None):
+    state = agent.tensor(obs)
+    dist = agent.distribution(state)
+    raw = dist.sample() if noise is None else dist.mean + dist.stddev * agent.tensor(noise)
+    return (raw.tanh().cpu().numpy(), state, raw, agent.action_log_probability(dist,raw),
+            agent.critic(state).squeeze(-1))
+
+
+def flight(agent, env, target, seed):
+    obs = env.reset(np.ones(1,bool))
+    if isinstance(env, Real):
+        env.trace = [dict(type="sample", telemetry=env.sample())]
+    rng = np.random.default_rng(seed) if seed is not None else None
+    while True:
+        if rng is None:
+            with torch.no_grad():
+                action = agent.distribution(agent.tensor(obs)).mean.tanh().cpu().numpy()
+        else:
+            action = sample(agent, obs, rng.standard_normal((1,5)))[0]
+        obs, _, term, trunc = env.step(action)
+        raw = env.raw()[0]
+        if raw[0] >= target or term[0] or trunc[0]:
+            return dict(reached=bool(raw[0]>=target), seconds=float(env.age[0]),
+                        peak_m=float(env.high[0]), **dict(zip(FIELDS, map(float,raw))))
+
+
+def check(agent, args, goal, update, model):
+    sim = Batch(1,model)
+    forecasts = [flight(agent,sim,goal,args.seed+i) for i in range(3)]
+    if not all(f["reached"] for f in forecasts):
+        print(f"{goal} m held: frozen policy reached it in {sum(f['reached'] for f in forecasts)}/3 sim flights.",flush=True)
+        return False,model
+    base = args.out/"paired_flights"
+    folder = base / f"milestone_{goal}_{time.time_ns()}"
+    folder.mkdir(parents=True)
+    results = []
+    mean_policy = None
+    real = Real(args)
+    try:
+        for i in range(3):
+            seed = args.seed + i
+            predicted = forecasts[i]
+            actual = flight(agent, real, goal, seed)
+            real.conn.krpc.paused = True
+            rows = [dict(type="start",profile=f"policy_{goal}"),dict(type="craft",vessel="Kerbal 1",
+                    body="Kerbin",atmosphere_depth=70000), *real.trace,dict(type="end",outcome=actual["reached"])]
+            with (folder/f"trial_{i}.jsonl").open("x") as f:
+                for row in rows:
+                    f.write(json.dumps(row)+"\n")
+            errors = {k:abs(predicted[k]-actual[k])/max(abs(actual[k]),1e-6)
+                      for k in ("seconds","peak_m","vertical_speed","horizontal_speed","liquid_fuel","solid_fuel")}
+            passed = (actual["reached"] and predicted["reached"] and actual["stage"]==predicted["stage"]
+                      and max(errors.values())<=.1)
+            results.append(dict(sim=predicted,ksp=actual,error_fraction=errors,passed=passed,
+                                horizontal_error_mps=abs(predicted["horizontal_speed"]-actual["horizontal_speed"])))
+        if not all(result["passed"] for result in results):
+            mean_policy = {
+                "sim": flight(agent, sim, goal, seed=None),
+                "ksp": flight(agent, real, goal, seed=None),
+            }
+            print(f"{goal} m mean policy: sim peak={mean_policy['sim']['peak_m']:.0f} m, "
+                  f"KSP peak={mean_policy['ksp']['peak_m']:.0f} m", flush=True)
+    finally:
+        real.close()
+    (folder/"comparison.json").write_text(
+        json.dumps(dict(update=update,trials=results,mean_policy=mean_policy),indent=2))
+    passed = all(r["passed"] for r in results)
+    candidate = model if passed else tune(folder,model)
+    print(f"{goal} m paired check: passed={passed}, details={folder}",flush=True)
+    return passed,candidate
+
+
+def train_ascent(args):
+    if min(args.updates, args.rollout_steps, args.epochs, args.batch_size) < 1:
+        raise ValueError("Updates, rollout steps, epochs and batch size must be positive.")
+    if args.real_ascent and not args.resume:
+        raise ValueError("--real-ascent requires --resume with an ascent checkpoint.")
+    if args.wandb_run_id and not (args.wandb and args.resume):
+        raise ValueError("--wandb-run-id requires --wandb and --resume.")
+    path = Path("models") / args.checkpoint
+    args.out = path.parent / path.stem
+    args.out.mkdir(parents=True,exist_ok=True)
+    torch.manual_seed(args.seed)
+    count = 1 if args.real_ascent else args.sim_workers
+    agent = PPOAgent(len(NAMES),action_size=5,device=args.device,learning_rate=args.learning_rate)
+    update = steps = level = 0
+    wandb_metadata = {}
+    if args.resume:
+        ck = torch.load(path,map_location=args.device,weights_only=True)
+        if ck["contract"]!="ascent_manual_v1":
+            raise ValueError("Incompatible ascent policy")
+        model = ck["dynamics"]
+        wandb_metadata = dict(ck.get("wandb") or {})
+        agent.load_state_dict(ck["model"])
+        agent.optimizer.load_state_dict(ck["optimizer"])
+        update,steps,level = ck["update"],ck["steps"],ck["level"]
+        torch.manual_seed(args.seed+update)
+    else:
+        model=manual_model(args.calibration)
+    env = Real(args) if args.real_ascent else Batch(count,model)
+    run = None
+    try:
+        if args.wandb:
+            import wandb
+            if args.wandb_run_id and wandb_metadata.get("id") not in (None, args.wandb_run_id):
+                raise ValueError("--wandb-run-id differs from the checkpoint.")
+            run_id = wandb_metadata.get("id") or args.wandb_run_id
+            run = wandb.init(project=wandb_metadata.get("project") or args.wandb_project,
+                             entity=wandb_metadata.get("entity") or args.wandb_entity,
+                             name=args.wandb_name, mode=args.wandb_mode, id=run_id,
+                             resume="allow" if run_id and args.wandb_mode=="online" else None)
+            wandb_metadata = dict(id=run.id, project=run.project, entity=run.entity)
+            run.define_metric("train/environment_steps")
+            run.define_metric("*", step_metric="train/environment_steps")
+        obs = env.reset(np.ones(count,bool))
+        next_check=update+1
+        for _ in range(args.updates):
+            start = time.perf_counter()
+            history = []
+            peak = 0
+            finished = successes = 0
+            for t in range(args.rollout_steps):
+                action,state,raw,logp,value = sample(agent, obs)
+                obs,reward,term,trunc = env.step(action)
+                peak = max(peak,float(env.raw()[:, 0].max()))
+                with torch.no_grad():
+                    bootstrap = agent.critic(agent.tensor(obs)).squeeze(-1)
+                done = term|trunc
+                finished += int(done.sum())
+                successes += int((term & (env.high >= LEVELS[-1])).sum())
+                history.append((state,raw,logp,value,agent.tensor(reward),bootstrap,
+                                agent.tensor(~term),agent.tensor(~done)))
+                if done.any():
+                    obs = env.reset(done)
+            if args.real_ascent:
+                env.conn.krpc.paused = True
+            states,actions,logps,values,rewards,boots,continuing,carry = map(torch.stack,zip(*history))
+            history.clear()
+            advantages = torch.empty_like(values)
+            tail = 0
+            for t in reversed(range(args.rollout_steps)):
+                delta = rewards[t] + args.gamma*boots[t]*continuing[t]-values[t]
+                tail = delta + args.gamma*args.gae_lambda*carry[t]*tail
+                advantages[t] = tail
+            collection = time.perf_counter()-start
+            metrics = agent.update(states.flatten(0,1), actions.flatten(0,1), logps.flatten(),
+                         advantages.flatten(), (values+advantages).flatten(), epochs=args.epochs,batch_size=args.batch_size)
+            if args.real_ascent:
+                env.conn.krpc.paused = False
+            update += 1
+            steps += count*args.rollout_steps
+            save_ascent(path,agent,update,steps,level,model,wandb_metadata)
+            if run is not None:
+                log = {"train/environment_steps": steps, "train/update": update,
+                       "rollout/collection_seconds": collection, "rollout/peak_m": peak,
+                       "rollout/reward_mean": rewards.mean().item(),
+                       "rollout/transitions_per_second": count*args.rollout_steps/collection,
+                       "episode/finished": finished,
+                       **{f"ppo/{k}":v for k,v in metrics.items() if v is not None}}
+                if finished:
+                    log["episode/success_rate"] = successes/finished
+                run.log(log)
+            print(f"update={update} steps={steps} collection/s={count*args.rollout_steps/collection:.0f} total/s={count*args.rollout_steps/(time.perf_counter()-start):.0f} peak={peak:.0f} m",flush=True)
+            del states, actions, logps, values, rewards, boots, continuing, carry, advantages
+            if (args.ksp_checks and not args.real_ascent and level < len(LEVELS)
+                    and peak >= LEVELS[level] and update >= next_check):
+                goal = LEVELS[level]
+                save_ascent(args.out/f"milestone_{goal}.pt",agent,update,steps,level,model,wandb_metadata)
+                next_check=update+10
+                try:
+                    passed,candidate = check(agent,args,goal,update,model)
+                except (ConnectionError, TimeoutError) as error:
+                    print(f"KSP check deferred: {error}",flush=True)
+                    continue
+                if candidate != model:
+                    model=candidate
+                    env = Batch(count,model)
+                    obs = env.reset(np.ones(count,bool))
+                if run is not None:
+                    run.log({"train/environment_steps": steps, "milestone/target_m": goal,
+                             "milestone/passed": int(passed)})
+                if passed:
+                    level += 1
+                save_ascent(path,agent,update,steps,level,model,wandb_metadata)
+    finally:
+        if args.real_ascent:
+            env.close()
+        if run is not None:
+            run.finish()
+
+

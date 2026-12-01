@@ -28,7 +28,7 @@ def clean(value):
 
 def guidance(profile, obs, elapsed, height, target):
 	speed = obs["surface_speed"]
-	if profile == "prograde" and speed >= 10:
+	if profile in ("prograde", "atmosphere_exit") and speed >= 10:
 		return "surface_prograde", None, 1.0
 	pitch, throttle = 90.0, 1.0
 	if profile in ("apoapsis", "confirmed_staging"):
@@ -79,6 +79,40 @@ def stage_snapshot(client, catalog):
 	)
 
 
+def read_local_forces(sc, flight, frame, engine_sources, stage):
+	"""Direct RPC reads bracketed by game UT. Force components are up, north, east."""
+	forces = {"ut_start": sc.ut}
+	for field in ("aerodynamic_force", "drag", "lift"):
+		forces[field + "_N"] = getattr(flight, field)
+	total = [0.0, 0.0, 0.0]
+	complete = True
+	readings = []
+	for name, decouple, engine, nozzles in engine_sources:
+		if decouple >= 0 and stage <= decouple:
+			continue
+		thrust = engine.thrust
+		if thrust <= 0:
+			continue
+		directions = []
+		if not nozzles:
+			complete = False
+		for nozzle in nozzles:
+			get_direction = getattr(nozzle, "thrust_direction", None)
+			direction = get_direction(frame) if get_direction is not None else None
+			magnitude = getattr(nozzle, "thrust", None)
+			if magnitude is None and len(nozzles) == 1:
+				magnitude = thrust
+			directions.append({"direction": direction, "thrust_N": magnitude})
+			if direction is None or magnitude is None:
+				complete = False
+			else:
+				for axis in range(3):
+					total[axis] += direction[axis] * magnitude
+		readings.append({"part": name, "thrust_N": thrust, "nozzles": directions})
+	forces.update(engine_thrust_N=total if complete else None, engines=readings, ut_end=sc.ut)
+	return forces
+
+
 def fly(client, args, profile, out):
 	conn, sc = client.conn, client.sc
 	record(out, "start", profile=profile, pad=args.save, interval_s=args.interval, limit_s=args.limit, target_apoapsis_m=args.target)
@@ -95,10 +129,12 @@ def fly(client, args, profile, out):
 		raise ValueError("No core LiquidFuel tanks found in decouple_stage 3.")
 	engines = {stage: [] for stage in (5, 4, 2)}
 	engine_catalog = []
+	engine_sources = []
 	for part in parts:
 		engine = part.engine
 		if engine is None:
 			continue
+		engine_sources.append((part.name, part.decouple_stage, engine, getattr(engine, "thrusters", ())))
 		if args.audit_stages:
 			engine_catalog.append((part, part.name, part.stage, part.decouple_stage, engine))
 		# Current stage 5 tracks the boosters; 4 tracks the remaining core.
@@ -109,6 +145,7 @@ def fly(client, args, profile, out):
 		raise ValueError("Kerbal 1 booster/core/upper engine layout did not match the pad vessel.")
 	burned = set()
 	crossed = False
+	local_flight = v.flight(client.surface_frame)
 	extra = {}
 	for key in AERO:
 		if hasattr(type(client.flight), key):
@@ -126,6 +163,7 @@ def fly(client, args, profile, out):
 		parts=layout,
 		optional_fields=list(extra),
 		vector_frame="body non-rotating: position, velocity, rotation, angular_velocity",
+		local_forces_frame="vessel surface_reference_frame: up, north, east; forces in N; UT in s",
 		aero_frame="body rotating",
 		attitude_frame="local surface",
 		resource_units="KSP units",
@@ -136,15 +174,18 @@ def fly(client, args, profile, out):
 	if not chutes:
 		raise ValueError("Expected a stock capsule parachute in stage 0.")
 	recovering = False
+	quiet_since = None
+	separation_request = None
 	chute_opened = False
 	touchdown = None
-	ascent_profile = profile in ASCENTS
+	ascent_profile = profile in ASCENTS or profile.startswith("pulse_")
 	client.prepare_autopilot()
 	start = sc.ut
 	initial_alt = obs["altitude"]
 	last_stage = start
 	previous_stage = None
 	empty_since = None
+	manual_active = False
 	airborne = False
 	pending = None
 	try:
@@ -153,6 +194,19 @@ def fly(client, args, profile, out):
 			ut = sc.ut
 			elapsed = ut - start
 			stage = obs["stage"]
+			if args.audit_stages and separation_request is not None and ut - separation_request <= 5.0:
+				for part, part_name, activation, _, engine in engine_catalog:
+					if activation != 2:
+						continue
+					try:
+						frame = client.root_part.reference_frame
+						distance = math.dist(part.position(frame), client.root_part.position(frame))
+						attached = part in v.parts.all
+						thrust = engine.thurst
+					except (RuntimeError, conn.krpc.ObjectDestroyedException) as error:
+						record(out, "separation_probe", ut=ut, part=part_name, unavailable=str(error))
+					else:
+						record(out, "seperation_probe", ut=ut, part=part_name, attached=attached, root_distance_m=distance, engine_thrust_N=thrust)
 			if obs["mass"] <= 0:
 				return "spacecraft_mass_lost"
 			core_fuel = sum(r.amount("LiquidFuel") for r in core) if stage >= 4 else None
@@ -174,7 +228,17 @@ def fly(client, args, profile, out):
 				empty_since = None
 			previous_stage = stage
 			obs.update({key: reader() for key, reader in extra.items()})
-			record(out, "sample", ut_read=ut, elapsed=elapsed, core_liquid_fuel=core_fuel, core_oxidizer=core_ox, tracked_engines=engine_state, telemetry=obs)
+			record(
+				out,
+				"sample",
+				ut_read=ut,
+				elapsed=elapsed,
+				core_liquid_fuel=core_fuel,
+				core_oxidizer=core_ox,
+				tracked_engines=engine_state,
+				telemetry=obs,
+				local_forces=read_local_forces(sc, local_flight, client.surface_frame, engine_sources, stage),
+			)
 			if not crossed and obs["altitude"] >= atmosphere_depth:
 				crossed = True
 				record(out, "atmosphere_exit", ut=ut, altitude=obs["altitude"], stage=stage)
@@ -210,6 +274,8 @@ def fly(client, args, profile, out):
 			# Allow the early-staging experiment enough height to return under canopy.
 			# If an ordinary flight is already descending near terrain, prioritize the pod.
 			emergency = returning and airborne and not grounded and obs["vertical_speed"] < -8 and obs["surface_altitude"] < 1800
+			if profile == "atmosphere_exit" and stage == 2 and crossed:
+				return_arc = True
 			if returning and not recovering and (emergency or stage < 2 or (stage == 2 and (upper_empty or return_arc or profile == "overstage"))):
 				recovering = True
 				record(
@@ -218,9 +284,34 @@ def fly(client, args, profile, out):
 			if recovering:
 				mode, pitch, throttle = "recovery", None, 0.0
 			else:
-				mode, pitch, throttle = guidance(profile, obs, elapsed, obs["altitude"] - initial_alt, args.target)
+				mode, pitch, throttle = guidance("apoapsis" if profile.startswith("pulse_") else profile, obs, elapsed, obs["altitude"] - initial_alt, args.target)
+			check_cutoff = profile == "atmosphere_exit" and recovering and stage == 2 and not emergency
+			if check_cutoff and engine_state and sum(e["thrust"] for e in engine_state) <= 1.0:
+				if quiet_since is None:
+					quiet_since = ut
+			else:
+				quiet_since = None
+			clearing_stage = separation_request is not None and ut - separation_request < 2.0
+			if check_cutoff or (clearing_stage and not emergency):
+				mode = "surfcase_prograde"
+			inputs = [0.0, 0.0, 0.0]
+			manual = profile.startswith("pulse_") and not recovering and 10 <= elapsed < 22
+			if manual:
+				if not manual_active:
+					client.manual_control()
+				for axis, onset in enumerate((10.0, 14.0, 18.0)):
+					if onset <= elapsed < onset + 0.8:
+						inputs[axis] = 0.2
+				client.apply_controls(throttle, *inputs)
+				mode, pitch = "manual_pulse", None
+			elif manual_active:
+				client.apply_controls(throttle, 0.0, 0.0, 0.0)
+				client.ap.engaged = True
+			manual_active = manual
 			direction = None
-			if mode == "surface_prograde":
+			if manual:
+				pass
+			elif mode == "surface_prograde":
 				velocity = v.velocity(body.reference_frame)
 				direction = sc.transform_direction(velocity, body.reference_frame, client.surface_frame)
 				client.ap.target_direction = direction
@@ -238,6 +329,8 @@ def fly(client, args, profile, out):
 				fire = False
 			if recovering:
 				fire = pending is None and ut - last_stage >= 0.5 and stage >= 2
+				if check_cutoff:
+					fire = fire and quiet_since is not None and ut - quiet_since >= 1.0
 				states = [c.state.name for c in chutes]
 				chute_opened |= "deployed" in states
 				if stage == 1 and pending is None and obs["vertical_speed"] < 0 and not grounded:
@@ -258,6 +351,7 @@ def fly(client, args, profile, out):
 				mode=mode,
 				pitch_deg=pitch,
 				heading_deg=90 if pitch is not None else None,
+				manual_inputs=inputs if manual else None,
 				direction_surface=direction,
 				throttle=throttle,
 				stage_requested=fire,
@@ -289,7 +383,7 @@ def fly(client, args, profile, out):
 def main():
 	parser = argparse.ArgumentParser(description=__doc__)
 	parser.add_argument("--audit-stages", action="store_true", help="Record attached engines and their actual thrust before and after each stage")
-	parser.add_argument("--profile", choices=("all", *PROFILES), default="all")
+	parser.add_argument("--profile", choices=("all", "pulse_pair", "atmosphere_exit", *PROFILES), default="all")
 	parser.add_argument("--save", default="kerbal1_pad")
 	parser.add_argument("--rpc-port", type=int, default=50000)
 	parser.add_argument("--stream-port", type=int, default=50001)
@@ -307,10 +401,14 @@ def main():
 	folder = args.out / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
 	folder.mkdir(parents=True)
 	profiles = PROFILES if args.profile == "all" else (args.profile,)
+	if args.profile == "pulse_pair":
+		profiles = ("apoapsis", "pulse_fit", "pulse_repeat")
+	from flight_sim.live_tune import monitor
+
 	for profile in profiles:
 		path = folder / (profile + ".jsonl")
 		print(f"{profile} -> {path}", flush=True)
-		with path.open("x", encoding="utf8") as out:
+		with path.open("x", encoding="utf8") as out, monitor(path, args.out):
 			conn = krpc.connect(name="KSP calibration", rpc_port=args.rpc_port, stream_port=args.stream_port)
 			try:
 				client = KSPClient(connection=conn, recovery_save=args.save)
@@ -325,6 +423,13 @@ def main():
 					conn.krpc.paused = True
 				finally:
 					conn.close()
+
+	import sys
+	from subprocess import run
+
+	tuner = Path(__file__).resolve().parent / "flight_sim" / "auto_calibrate.py"
+	run([sys.executable, str(tuner), str(args.out)], check=True)
+	run([sys.executable, str(tuner.with_name("check_ascent.py")), str(args.out)], check=True)
 
 
 if __name__ == "__main__":

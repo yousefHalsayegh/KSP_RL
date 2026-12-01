@@ -1,8 +1,8 @@
 {
   "version": 2,
-  "dgSpecHash": "04gR0m9mFfU=",
+  "dgSpecHash": "84Y6GVofOZ0=",
   "success": true,
-  "projectFilePath": "c:\\Users\\Yoyo\\Documents\\GitHub\\KSP_RL\\C-sharp\\ksp-addon\\WorkerServerSelector.csproj",
+  "projectFilePath": "C:\\Users\\Yoyo\\Documents\\GitHub\\KSP_RL\\C-sharp\\ksp-addon\\WorkerServerSelector.csproj",
   "expectedPackageFiles": [
     "C:\\Users\\Yoyo\\.nuget\\packages\\microsoft.netframework.referenceassemblies\\1.0.3\\microsoft.netframework.referenceassemblies.1.0.3.nupkg.sha512",
     "C:\\Users\\Yoyo\\.nuget\\packages\\microsoft.netframework.referenceassemblies.net472\\1.0.3\\microsoft.netframework.referenceassemblies.net472.1.0.3.nupkg.sha512"

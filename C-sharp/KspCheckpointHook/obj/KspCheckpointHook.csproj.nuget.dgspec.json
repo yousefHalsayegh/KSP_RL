@@ -1,17 +1,17 @@
 {
   "format": 1,
   "restore": {
-    "c:\\Users\\Yoyo\\Documents\\GitHub\\KSP_RL\\C-sharp\\KspCheckpointHook\\KspCheckpointHook.csproj": {}
+    "C:\\Users\\Yoyo\\Documents\\GitHub\\KSP_RL\\C-sharp\\KspCheckpointHook\\KspCheckpointHook.csproj": {}
   },
   "projects": {
-    "c:\\Users\\Yoyo\\Documents\\GitHub\\KSP_RL\\C-sharp\\KspCheckpointHook\\KspCheckpointHook.csproj": {
+    "C:\\Users\\Yoyo\\Documents\\GitHub\\KSP_RL\\C-sharp\\KspCheckpointHook\\KspCheckpointHook.csproj": {
       "version": "1.0.0",
       "restore": {
-        "projectUniqueName": "c:\\Users\\Yoyo\\Documents\\GitHub\\KSP_RL\\C-sharp\\KspCheckpointHook\\KspCheckpointHook.csproj",
+        "projectUniqueName": "C:\\Users\\Yoyo\\Documents\\GitHub\\KSP_RL\\C-sharp\\KspCheckpointHook\\KspCheckpointHook.csproj",
         "projectName": "KspCheckpointHook",
-        "projectPath": "c:\\Users\\Yoyo\\Documents\\GitHub\\KSP_RL\\C-sharp\\KspCheckpointHook\\KspCheckpointHook.csproj",
+        "projectPath": "C:\\Users\\Yoyo\\Documents\\GitHub\\KSP_RL\\C-sharp\\KspCheckpointHook\\KspCheckpointHook.csproj",
         "packagesPath": "C:\\Users\\Yoyo\\.nuget\\packages\\",
-        "outputPath": "c:\\Users\\Yoyo\\Documents\\GitHub\\KSP_RL\\C-sharp\\KspCheckpointHook\\obj\\",
+        "outputPath": "C:\\Users\\Yoyo\\Documents\\GitHub\\KSP_RL\\C-sharp\\KspCheckpointHook\\obj\\",
         "projectStyle": "PackageReference",
         "configFilePaths": [
           "C:\\Users\\Yoyo\\AppData\\Roaming\\NuGet\\NuGet.Config"

@@ -1,6 +1,7 @@
 import argparse
 import ctypes
 import faulthandler
+import socket
 import subprocess
 import time
 import traceback
@@ -16,6 +17,7 @@ import torch
 from agent import PPOAgent
 from client import KSPClient
 from environment import KSPEnvironment
+from inference import add_inference_args, run_inference
 from training import train
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -99,12 +101,23 @@ def position_windows(workers, args):
 		print(f"Positioned worker {index} at ({x}, {y})")
 
 
+def check_worker_ports(index, rpc_port, stream_port):
+	for port in (rpc_port, stream_port):
+		with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+			if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+				probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+			try:
+				probe.bind(("127.0.0.1", port))
+			except OSError as error:
+				raise RuntimeError(f"RL-{index} cannot reserve port {port}. Close the existing listener or use --reuse-games if these are the intended KSP workers.") from error
+
+
 def launch_games(args, workers, indices=None):
 	executable = Path(args.ksp).expanduser().resolve()
 	if not args.reuse_games and not executable.is_file():
 		raise FileNotFoundError(f"KSP executable not found: {executable}")
 
-	for index in (range(args.instances) if indices is None else indices):
+	for index in range(args.instances) if indices is None else indices:
 		started = time.monotonic()
 		worker = {"index": index, "process": None}
 		pad_save = None
@@ -126,6 +139,7 @@ def launch_games(args, workers, indices=None):
 		else:
 			rpc_port = args.base_rpc_port + 2 * index
 			stream_port = rpc_port + 1
+			check_worker_ports(index, rpc_port, stream_port)
 			command = [
 				str(executable),
 				"-screen-fullscreen",
@@ -140,12 +154,12 @@ def launch_games(args, workers, indices=None):
 			]
 			if args.headless:
 				command += ["-batchmode", "-nographics"]
-			if args.curriculum_dir is not None:
-				log_dir = args.curriculum_dir / "ksp_logs"
-				log_dir.mkdir(parents=True, exist_ok=True)
-				command += ["-logFile", str(log_dir / f"worker-{index:02d}.log")]
+			log_dir = (args.curriculum_dir or Path("runs").resolve()) / "ksp_logs"
+			log_dir.mkdir(parents=True, exist_ok=True)
+			log = log_dir / f"worker-{index:02d}-{time.time_ns()}.log"
+			command += ["-logFile", str(log)]
 
-			print(f"\nLaunching worker {index}...")
+			print(f"\nLaunching RL-{index} on {rpc_port}/{stream_port}. KSP log: {log}", flush=True)
 			worker["process"] = subprocess.Popen(command, cwd=executable.parent)
 
 		connect_games([worker], args)
@@ -219,8 +233,6 @@ def main():
 	log_path = Path(__file__).resolve().with_name("training_stall.log")
 	_stack_log = log_path.open("a", encoding="utf-8", buffering=1)
 	print("\n=== KSP trainer started ===", file=_stack_log, flush=True)
-	faulthandler.dump_traceback_later(60, repeat=True, file=_stack_log)
-
 	parser = argparse.ArgumentParser(description="Launch KSP training instances.")
 	parser.add_argument("--ksp", required=True, help="Path to KSP_x64.exe")
 	parser.add_argument("--worker-timeout", type=float, default=120.0, help="Wall seconds for one collection operation before recycling its game.")
@@ -246,6 +258,7 @@ def main():
 	parser.add_argument("--expand-observations", action="store_true")
 	parser.add_argument("--wandb", action="store_true")
 	parser.add_argument("--headless", action="store_true")
+	parser.add_argument("--calibration-flights", type=int, default=0, help="Collect and fit this many completed pad flights while training live PPO.")
 	parser.add_argument("--wandb-project", default="ksp-rl")
 	parser.add_argument("--wandb-entity", default=None)
 	parser.add_argument("--wandb-name", default=None)
@@ -254,7 +267,25 @@ def main():
 	parser.add_argument("--reuse-games", action="store_true")
 	parser.add_argument("--curriculum-dir", type=Path, default=None, help="Enable the altitude curriculum and store its flight saves and logs here.")
 	parser.add_argument("--ksp-save-name", help="Folder under KSP/saves containing the current quicksave.sfs.")
+	parser.add_argument("--hybrid", action="store_true", help="Alternate live calibration/PPO and simulated ascent/PPO.")
+	parser.add_argument("--sim-workers", type=int, default=1024)
+	parser.add_argument("--sim-rollout-steps", type=int, default=64)
+	add_inference_args(parser)
+
 	args = parser.parse_args()
+
+	if args.inference_runs:
+		args.instances = 1
+	if args.hybrid:
+		if args.checkpoint == "ppo_parallel.pt":
+			args.checkpoint = "ppo_hybrid.pt"
+		args.calibration_flights = args.calibration_flights or 30
+		if min(args.sim_workers, args.sim_rollout_steps) < 1:
+			parser.error("Sim workers and rollout steps must be positive.")
+	if args.calibration_flights < 0:
+		parser.error("--calibration-flights must be nonnegative.")
+	if args.calibration_flights and args.curriculum_dir is not None:
+		parser.error("Collect calibration flights from the launchpad without --curriculum-dir.")
 
 	original_showwarning = warnings.showwarning
 	warnings.filterwarnings("once", message="Mean of empty slice", category=RuntimeWarning)
@@ -268,6 +299,9 @@ def main():
 
 	if min(args.instances, args.width, args.height, args.startup_timeout, args.worker_timeout) <= 0:
 		parser.error("Instance count, dimensions and timeout must be positive.")
+
+	if args.base_rpc_port < 1 or args.base_rpc_port + 2 * args.instances - 1 > 65535:
+		parser.error("Worker RPC/stream port pairs must fit within ports 1–65535.")
 
 	workers = []
 	if args.curriculum_dir is not None:
@@ -287,7 +321,16 @@ def main():
 					replacement[0]["process"].kill()
 				raise
 
-		train(args, workers, relaunch)
+		if args.inference_runs:
+			comparison = run_inference(args, workers[0], find_window=find_window)
+
+			if comparison is not None and args.wandb:
+				import wandb
+
+				with wandb.init(project=args.wandb_project, entity=args.wandb_entity, name=args.wandb_name, mode=args.wandb_mode, job_type="frozen-policy-check") as run:
+					run.log(comparison)
+		else:
+			train(args, workers)
 
 	finally:
 		for worker in workers:

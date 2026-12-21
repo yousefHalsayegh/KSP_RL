@@ -39,6 +39,7 @@ class KerbalSim:
         self.east = self.omega*(p["radius"]+self.h)
         self.pitch = np.full(count,90.)
         self.thrust = np.zeros(count)
+        self.engine_thrust = np.zeros((count, 3))
         self.done = np.zeros(count,dtype=bool)
         self.ground = ground
         self.canopy = np.zeros(count)  # effective canopy drag area
@@ -58,21 +59,31 @@ class KerbalSim:
 
     def activate(self, pulse=True):
         """One stage per rising command; caller supplies a one-shot mask."""
-        self.stage -= ((self.stage>0) & ~self.done & np.asarray(pulse,dtype=bool))
+        activated = (self.stage > 0) & ~self.done & np.asarray(pulse, dtype=bool)
+        # Record remaining fuel before staging clears the detached tanks.
+        liquid_mass_per_unit = (self.p["density"]["LiquidFuel"]
+                                + self.p["mixture"] * self.p["density"]["Oxidizer"])
+        discarded = np.where(activated & (self.stage == 5),
+                             self.solid * self.p["density"]["SolidFuel"], 0.0)
+        discarded += np.where(activated & (self.stage == 4), self.core * liquid_mass_per_unit, 0.0)
+        discarded += np.where(activated & (self.stage == 2), self.upper * liquid_mass_per_unit, 0.0)
+        self.stage -= activated
         self.solid[self.stage<5]=0
         self.core[self.stage<4]=0
         self.upper[self.stage<2]=0
+        return discarded
 
     def step(self, throttle, pitch_deg, dt=.2, stage=False):
         """Advance all slots. Inputs broadcast; pitch is a target, not joystick deflection."""
         if not np.isfinite(dt) or dt<=0:
             raise ValueError("dt must be finite and positive")
-        self.activate(stage)
+        discarded_propellant_mass = self.activate(stage)
         throttle=np.clip(throttle,0,1)
         n=max(1,math.ceil(dt/.1))
         for _ in range(n):
             self._advance(throttle,pitch_deg,dt/n)
         self.t+=dt
+        return discarded_propellant_mass
 
     def _advance(self,throttle,target,dt):
         p=self.p
@@ -90,12 +101,13 @@ class KerbalSim:
         mach=speed/sound
         mass=self.mass
         self.thrust.fill(0)
-        for key,fuel,enabled,control in (
+        for index, (key,fuel,enabled,control) in enumerate((
                 ("5",self.solid,self.stage==5,1.),("4",self.core,(self.stage==4)|(self.stage==5),throttle),
-                ("2",self.upper,self.stage==2,throttle)):
+                ("2",self.upper,self.stage==2,throttle))):
             vac,slope,rate=p["engines"][key]
             burn=np.minimum(fuel,rate*dt*control*enabled*~self.done)
-            self.thrust+=np.maximum(0,vac+slope*pressure/101325)*burn/(rate*dt)
+            self.engine_thrust[:, index] = np.maximum(0,vac+slope*pressure/101325)*burn/(rate*dt)
+            self.thrust += self.engine_thrust[:, index]
             fuel-=burn
         # Kerbal 1 upper stack: dynamic pressure limits achievable incidence.
         flight_path=np.rad2deg(np.arctan2(self.radial,v_e))
@@ -145,14 +157,48 @@ class KerbalSim:
             self.north=np.where(active & ~self.done,vn,0)
         self.east=np.where(active&~self.done,ve,0)+self.omega*(p["radius"]+self.h)
 
+    def flight_observation(self):
+        """KSP telemetry fields available from the batched physics state."""
+        radius = self.p["radius"] + self.h
+        horizontal_speed = np.hypot(self.east - self.omega * radius, self.north)
+        surface_speed = np.hypot(self.radial, horizontal_speed)
+        density = np.interp(self.h, self.atmos[0], self.atmos[2])
+        depth = self.p["atmosphere_depth"]
+        density *= np.clip((depth - self.h) / (depth - self.atmos[0, -1]), 0, 1)
+        apoapsis, periapsis, eccentricity = self.orbital_elements()
+        return {
+            "altitude": self.h.copy(),
+            "surface_altitude": self.h - self.ground,
+            "vertical_speed": self.radial.copy(),
+            "horizontal_speed": horizontal_speed,
+            "surface_speed": surface_speed,
+            "dynamic_pressure": 0.5 * density * surface_speed**2,
+            "apoapsis": apoapsis,
+            "periapsis": periapsis,
+            "eccentricity": eccentricity,
+            "mass": self.mass,
+            "thrust": self.thrust.copy(),
+            "liquid_fuel": self.core + self.upper,
+            "oxidizer": (self.core + self.upper) * self.p["mixture"],
+            "solid_fuel": self.solid.copy(),
+            "stage": self.stage.copy(),
+        }
+
+    def orbital_elements(self):
+        radius = self.h + self.p["radius"]
+        mu = self.p["mu"]
+        tangent_speed_squared = self.east**2 + self.north**2
+        energy = (self.radial**2 + tangent_speed_squared) / 2 - mu / radius
+        angular_momentum_squared = radius**2 * tangent_speed_squared
+        eccentricity = np.sqrt(np.maximum(0, 1 + 2 * energy * angular_momentum_squared / mu**2))
+        periapsis = angular_momentum_squared / (mu * (1 + eccentricity))
+        with np.errstate(divide="ignore"):
+            apoapsis = np.where(energy < 0, -mu / energy - periapsis, np.inf)
+        return apoapsis-self.p["radius"], periapsis-self.p["radius"], eccentricity
+
     def apsides(self):
-        r=self.h+self.p["radius"]
-        energy=(self.radial**2+self.east**2)/2-self.p["mu"]/r
-        h2=(r*self.east)**2
-        ecc=np.sqrt(np.maximum(0,1+2*energy*h2/self.p["mu"]**2))
-        rp=h2/(self.p["mu"]*(1+ecc))
-        ra=np.where(energy<0,-self.p["mu"]/np.minimum(energy,-1e-12)-rp,np.inf)
-        return ra-self.p["radius"],rp-self.p["radius"]
+        apoapsis, periapsis, _ = self.orbital_elements()
+        return apoapsis, periapsis
 
 
 def rotate(q, vector):

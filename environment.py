@@ -43,8 +43,11 @@ class KSPEnvironment:
 		saved_fuel_weight=1.0,
 		atmosphere_exit_bonus=5.0,
 		ascent_milestone_bonus=1.0,
+		shared_ascent=False,
 	):
 
+		self.shared_ascent = shared_ascent
+		self.ascent_goal = None
 		self.client = client
 		self.task = task
 		self._validate_task()
@@ -378,6 +381,12 @@ class KSPEnvironment:
 			return self.end_failed_episode("spacecraft_destroyed")
 		reward = self.calculate_reward(observation, staging_reward, wasted_mass)
 		terminated, truncated, info = self.check_episode_end(observation)
+		if self.ascent_goal is not None:
+			if observation["altitude"] >= self.ascent_goal:
+				terminated, truncated = True, False
+				info.update(success=True, end_reason="ascent_goal")
+			elif not terminated and info["elapsed"] >= self.episode_seconds:
+				truncated = True
 		info["task"] = self.task
 		info["atmosphere_exit_achieved"] = self.atmosphere_exit_achieved
 
@@ -626,8 +635,9 @@ class KSPEnvironment:
 
 			features[name] = math.copysign(math.log1p(abs(value)), value)
 
-		add_vector("position", observation["position"], self.radius_scale)
-		add_vector("velocity", observation["velocity"], self.velocity_scale)
+		if not self.shared_ascent:
+			add_vector("position", observation["position"], self.radius_scale)
+			add_vector("velocity", observation["velocity"], self.velocity_scale)
 
 		rotation = np.asarray(observation["rotation"], dtype=np.float64)
 
@@ -666,7 +676,8 @@ class KSPEnvironment:
 		features["available_thrust_to_weight"] = observation["available_thrust"] / (mass * self.gravity_scale)
 
 		for field, scale in self.resource_scales.items():
-			features[field] = observation[field] / scale
+			if not self.shared_ascent or field != "electric_charge":
+				features[field] = observation[field] / scale
 
 		features["stage"] = observation["stage"] / 6.0
 		features["stage_requested"] = float(self.stage_requested)
@@ -679,12 +690,13 @@ class KSPEnvironment:
 		features["yaw_input"] = observation["yaw_input"]
 		features["roll_input"] = observation["roll_input"]
 
-		features["next_stage_available"] = observation["next_stage_available"]
-		for name in ("next_stage_engine_count", "next_stage_decoupled_part_count", "next_stage_parachute_count", "next_stage_launch_clamp_count"):
-			features[name] = math.log1p(observation[name])
-		features["next_stage_vacuum_twr"] = observation["next_stage_vacuum_thrust"] / (mass * self.gravity_scale)
-		features["next_stage_dry_mass_fraction"] = observation["next_stage_dry_mass"] / self.mass_scale
-		features["next_stage_propellant_mass_fraction"] = observation["next_stage_propellant_mass"] / self.mass_scale
+		if not self.shared_ascent:
+			features["next_stage_available"] = observation["next_stage_available"]
+			for name in ("next_stage_engine_count", "next_stage_decoupled_part_count", "next_stage_parachute_count", "next_stage_launch_clamp_count"):
+				features[name] = math.log1p(observation[name])
+			features["next_stage_vacuum_twr"] = observation["next_stage_vacuum_thrust"] / (mass * self.gravity_scale)
+			features["next_stage_dry_mass_fraction"] = observation["next_stage_dry_mass"] / self.mass_scale
+			features["next_stage_propellant_mass_fraction"] = observation["next_stage_propellant_mass"] / self.mass_scale
 
 		# Append context so the previous 47 feature names/order remain intact.
 		for task in self.TASKS:
@@ -737,7 +749,7 @@ class KSPEnvironment:
 
 	def outcome_reward(self, reason):
 		if self.task == "orbit":
-			rewards = {"orbit_achieved": 10.0, "returned_to_surface": -10.0, "spacecraft_destroyed": -15.0, "spacecraft_mass_lost": -5.0, "time_limit": -20.0}
+			rewards = {"ascent_goal": self.ascent_milestone_bonus, "orbit_achieved": 10.0, "returned_to_surface": -10.0, "spacecraft_destroyed": -15.0, "spacecraft_mass_lost": -5.0, "time_limit": -20.0}
 
 			if reason is None:
 				return 0.0

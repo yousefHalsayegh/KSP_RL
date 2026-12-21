@@ -37,7 +37,7 @@ def read_window(path):
 def predict_rate(model,rate,control,dt):
     """Advance body-frame rad/s. Supports a batch of rates and controls."""
     damping=np.asarray(model["damping"])
-    drive=np.asarray(control)@np.asarray(model["gain"])+np.asarray(model["bias"])
+    drive=np.einsum("...i,...ij->...j", control, model["gain"])+np.asarray(model["bias"])
     return np.exp(-damping*dt)*rate + (-np.expm1(-damping*dt)/damping)*drive
 
 def fit_and_check(fit,repeat):

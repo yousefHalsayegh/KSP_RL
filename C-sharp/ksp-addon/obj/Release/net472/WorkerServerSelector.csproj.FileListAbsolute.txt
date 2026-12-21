@@ -1,0 +1,8 @@
+C:\Users\Yoyo\Documents\GitHub\KSP_RL\C-sharp\ksp-addon\obj\Release\net472\WorkerServerSelector.csproj.AssemblyReference.cache
+C:\Users\Yoyo\Documents\GitHub\KSP_RL\C-sharp\ksp-addon\obj\Release\net472\WorkerServerSelector.GeneratedMSBuildEditorConfig.editorconfig
+C:\Users\Yoyo\Documents\GitHub\KSP_RL\C-sharp\ksp-addon\obj\Release\net472\WorkerServerSelector.csproj.CoreCompileInputs.cache
+C:\Users\Yoyo\Documents\GitHub\KSP_RL\C-sharp\ksp-addon\obj\Release\net472\WorkerServerSelector.sourcelink.json
+C:\Users\Yoyo\Documents\GitHub\KSP_RL\C-sharp\ksp-addon\bin\Release\net472\WorkerServerSelector.dll
+C:\Users\Yoyo\Documents\GitHub\KSP_RL\C-sharp\ksp-addon\bin\Release\net472\WorkerServerSelector.pdb
+C:\Users\Yoyo\Documents\GitHub\KSP_RL\C-sharp\ksp-addon\obj\Release\net472\WorkerServerSelector.dll
+C:\Users\Yoyo\Documents\GitHub\KSP_RL\C-sharp\ksp-addon\obj\Release\net472\WorkerServerSelector.pdb

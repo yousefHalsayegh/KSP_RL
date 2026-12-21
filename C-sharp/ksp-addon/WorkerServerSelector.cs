@@ -60,12 +60,26 @@ namespace KSPRL
                     .Where(server => server.Name == name)
                     .ToList();
 
-                if (matches.Count > 1)
-                    throw new InvalidOperationException(
-                        "Multiple saved servers have the name " + name
-                    );
+                // Saved definitions may have different IDs for the same worker name.
+                // Prefer the definition whose settings already match this process.
+                var definition = matches.FirstOrDefault(server =>
+                    server.Settings.TryGetValue("rpc_port", out var savedRpc) &&
+                    savedRpc == rpcPort.ToString() &&
+                    server.Settings.TryGetValue("stream_port", out var savedStream) &&
+                    savedStream == streamPort.ToString()
+                ) ?? matches.FirstOrDefault();
 
-                var definition = matches.SingleOrDefault();
+                foreach (var duplicate in matches.Where(server => server != definition))
+                {
+                    if (duplicate.Id != definition.Id)
+                    {
+                        foreach (var listener in core.Servers.Where(server => server.Id == duplicate.Id).ToArray())
+                            core.Remove(listener.Id);
+                    }
+                    configuration.Servers.Remove(duplicate);
+                }
+                if (matches.Count > 1)
+                    Debug.Log("[KSPRL] Consolidated " + matches.Count + " definitions for " + name);
                 bool changed = false;
 
                 if (definition == null)
@@ -118,7 +132,10 @@ namespace KSPRL
                 if (!selected.Running)
                     selected.Start();
 
-                Debug.Log("[KSPRL] Ready: " + name + " | " + selected.Address);
+                if (!selected.Running)
+                    throw new InvalidOperationException("Could not bind both worker ports.");
+
+                Debug.Log("[KSPRL] Ready: " + name + " | RPC " + rpcPort + " | stream " + streamPort);
             }
             catch (Exception error)
             {

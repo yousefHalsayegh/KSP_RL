@@ -5,11 +5,12 @@ from pathlib import Path
 import numpy as np
 
 if __package__:
-    from .manual_response import fit_and_check, predict_rate, body_rate
+    from .manual_response import advance_rotation, body_rate, fit_and_check, flow_torque, predict_rate, rotate
 else:
-    from manual_response import fit_and_check, predict_rate, body_rate
+    from manual_response import advance_rotation, body_rate, fit_and_check, flow_torque, predict_rate, rotate
 
 _checked_calibrations = False
+BASE_PARAMETERS = Path(__file__).with_name("kerbal1.json")
 
 class KerbalSim:
     def __init__(self, count=1, params=None, ground=0.0):
@@ -22,8 +23,7 @@ class KerbalSim:
                     from auto_calibrate import refresh
                 refresh(Path(__file__).resolve().parent.parent/"runs"/"calibration")
                 _checked_calibrations = True
-            active = Path(__file__).with_name("kerbal1_active.json")
-            params = json.loads((active if active.exists() else active.with_name("kerbal1.json")).read_text())
+            params = parameters()
         self.p = p = params
         self.stack_lift_area = p.get("stack_lift_area", 0.)
         self.atmos = np.asarray(p["atmos"]).T
@@ -40,6 +40,12 @@ class KerbalSim:
         self.pitch = np.full(count,90.)
         self.thrust = np.zeros(count)
         self.engine_thrust = np.zeros((count, 3))
+        self.stage_aero = {int(stage): values for stage, values in p.get("stage_aero", {}).items()}
+        self.gimbal = np.asarray(p["core_gimbal"]) if "core_gimbal" in p else None
+        self.gimbal_direction = None
+        self.record_forces = False
+        self.thrust_vector = np.zeros((count, 3))
+        self.aero_vector = np.zeros((count, 3))
         self.done = np.zeros(count,dtype=bool)
         self.ground = ground
         self.canopy = np.zeros(count)  # effective canopy drag area
@@ -79,7 +85,7 @@ class KerbalSim:
             raise ValueError("dt must be finite and positive")
         discarded_propellant_mass = self.activate(stage)
         throttle=np.clip(throttle,0,1)
-        n=max(1,math.ceil(dt/.1))
+        n=max(1,math.ceil(dt/.1 - 1e-8))
         for _ in range(n):
             self._advance(throttle,pitch_deg,dt/n)
         self.t+=dt
@@ -132,9 +138,18 @@ class KerbalSim:
             area+=select*np.interp(mach,*curve)
         upper_incidence=np.deg2rad(self.pitch-flight_path)
         if manual:
-            cosine=(up_force*self.radial+north_force*self.north+east_force*v_e)/np.maximum(speed,1e-9)
-            upper_incidence=np.arccos(np.clip(cosine,-1,1))
+            airflow = np.column_stack((self.radial, self.north, v_e)) / np.maximum(speed[:, None], 1e-9)
+            cosine = np.clip(np.sum(self.manual_direction * airflow, axis=1), -1., 1.)
+            upper_incidence=np.arccos(cosine)
         area+=(self.stage==2)*self.upper_drag_gain*np.maximum(0,np.abs(np.sin(upper_incidence))-0.02)
+        lift_area = np.full_like(r, self.stack_lift_area)
+        if manual:
+            for stage, coefficients in self.stage_aero.items():
+                active_stage = self.stage == stage
+                reference_area = np.interp(mach, *np.asarray(coefficients["mach_area"]).T)
+                area = np.where(active_stage, reference_area + coefficients["incidence_area"] *
+                                np.sin(upper_incidence)**2, area)
+                lift_area = np.where(active_stage, coefficients["lift_area"], lift_area)
         # Stock chute staging in the replay occurs only when the collector allows it.
         armed=(self.stage==0)&(self.radial<0)&(pressure>4000)
         canopy_target=np.where(self.h-self.ground<1000,p["canopy"][1],p["canopy"][0])
@@ -142,13 +157,33 @@ class KerbalSim:
         area=np.maximum(area,self.canopy)
         damping=1+dt*.5*rho*area*speed/mass
         active=(self.stage<6)&~self.done
-        lift_accel = (self.stage >= 4) * q * self.stack_lift_area * np.sin(2*upper_incidence) / mass
-        gamma = np.deg2rad(flight_path)
-        vr=(self.radial+dt*(self.thrust*up_force/mass+lift_accel*np.cos(gamma)-p["mu"]/r**2+self.east**2/r))/damping
-        ve=(v_e+dt*(self.thrust*east_force/mass-lift_accel*np.sin(gamma)-self.radial*(self.east/r+self.omega)))/damping
+        lift_scale = (self.stage >= 4) * q * lift_area / mass
+        if manual:
+            # Keep the fitted sin(2*incidence) magnitude and apply it in the
+            # plane through the nose and airflow, perpendicular to airflow.
+            normal = self.manual_direction - cosine[:, None] * airflow
+            lift_up, lift_north, lift_east = ((2 * lift_scale * cosine)[:, None] * normal).T
+            thrust_up, thrust_north, thrust_east = (self.thrust[:, None] * self.manual_direction).T
+            if self.gimbal_direction is not None:
+                correction = self.engine_thrust[:, 1, None] * (self.gimbal_direction - self.manual_direction)
+                thrust_up += correction[:, 0]
+                thrust_north += correction[:, 1]
+                thrust_east += correction[:, 2]
+        else:
+            lift_accel = lift_scale * np.sin(2 * upper_incidence)
+            gamma = np.deg2rad(flight_path)
+            lift_up, lift_east = lift_accel * np.cos(gamma), -lift_accel * np.sin(gamma)
+            thrust_up, thrust_east = self.thrust * up_force, self.thrust * east_force
+        vr=(self.radial+dt*(thrust_up/mass+lift_up-p["mu"]/r**2+self.east**2/r))/damping
+        ve=(v_e+dt*(thrust_east/mass+lift_east-self.radial*(self.east/r+self.omega)))/damping
         if manual:
             vr+=dt*self.north**2/r/damping
-            vn=(self.north+dt*(self.thrust*north_force/mass-self.radial*self.north/r))/damping
+            vn=(self.north+dt*(thrust_north/mass+lift_north-self.radial*self.north/r))/damping
+            if self.record_forces:
+                self.thrust_vector[:] = np.column_stack((thrust_up, thrust_north, thrust_east))
+                implicit_drag = -.5 * rho * area * speed
+                self.aero_vector[:] = (mass[:, None] * np.column_stack((lift_up, lift_north, lift_east))
+                                       + implicit_drag[:, None] * np.column_stack((vr, vn, ve)))
         self.h+=np.where(active,dt*(self.radial+vr)/2,0)
         self.done|=active&(self.h<=self.ground)&(vr<0)
         self.h=np.maximum(self.h,self.ground)
@@ -162,9 +197,6 @@ class KerbalSim:
         radius = self.p["radius"] + self.h
         horizontal_speed = np.hypot(self.east - self.omega * radius, self.north)
         surface_speed = np.hypot(self.radial, horizontal_speed)
-        density = np.interp(self.h, self.atmos[0], self.atmos[2])
-        depth = self.p["atmosphere_depth"]
-        density *= np.clip((depth - self.h) / (depth - self.atmos[0, -1]), 0, 1)
         apoapsis, periapsis, eccentricity = self.orbital_elements()
         return {
             "altitude": self.h.copy(),
@@ -172,7 +204,7 @@ class KerbalSim:
             "vertical_speed": self.radial.copy(),
             "horizontal_speed": horizontal_speed,
             "surface_speed": surface_speed,
-            "dynamic_pressure": 0.5 * density * surface_speed**2,
+            "dynamic_pressure": self.dynamic_pressure(surface_speed),
             "apoapsis": apoapsis,
             "periapsis": periapsis,
             "eccentricity": eccentricity,
@@ -182,7 +214,25 @@ class KerbalSim:
             "oxidizer": (self.core + self.upper) * self.p["mixture"],
             "solid_fuel": self.solid.copy(),
             "stage": self.stage.copy(),
+            "parachute_deployed": (self.stage == 0) & (self.canopy > 0.0),
         }
+
+    def surface_velocity(self):
+        east = self.east - self.omega * (self.p["radius"] + self.h)
+        return np.column_stack((self.radial, self.north, east))
+
+    def set_steering(self, attitude, controls):
+        self.manual_direction = attitude.axes()[0]
+        if self.gimbal is not None:
+            transverse = controls @ self.gimbal[:3] + self.gimbal[3]
+            direction = unit(np.column_stack((transverse[:, 0], np.ones(len(controls)), transverse[:, 1])))
+            self.gimbal_direction = rotate(attitude.q, direction) @ attitude.frame.T
+
+    def dynamic_pressure(self, speed):
+        density = np.interp(self.h, self.atmos[0], self.atmos[2])
+        depth = self.p["atmosphere_depth"]
+        density *= np.clip((depth - self.h) / (depth - self.atmos[0, -1]), 0, 1)
+        return 0.5 * density * speed**2
 
     def orbital_elements(self):
         radius = self.h + self.p["radius"]
@@ -199,11 +249,6 @@ class KerbalSim:
     def apsides(self):
         apoapsis, periapsis, _ = self.orbital_elements()
         return apoapsis, periapsis
-
-
-def rotate(q, vector):
-    u = q[..., :3]
-    return vector + 2*np.cross(u, np.cross(u,vector)+q[...,3:]*vector)
 
 
 def unit(x):
@@ -248,15 +293,14 @@ class Attitude:
         right=rotate(self.q,np.array([1.,0.,0.])) @ self.frame.T
         return forward,right
 
-    def advance(self,controls,active,dt):
-        w=predict_rate(self.model,self.rate,controls,dt)
+    def advance(self,controls,active,dt,velocity=None,pressure=None,throttle=None):
+        flow = None
+        if velocity is not None and "aero_gain" in self.model:
+            flow = flow_torque(self.q, velocity @ self.frame, pressure)
+        w=predict_rate(self.model,self.rate,controls,dt,flow,throttle,pressure)
         w*=active[:,None]
         mean=(self.rate+w)*.5*self.model["rate_scale"]
-        theta=np.linalg.norm(mean,axis=1,keepdims=True)*dt
-        v=mean*(dt*.5*np.sinc(theta/(2*np.pi)))
-        c=np.cos(theta*.5)
-        u,s=self.q[:,:3],self.q[:,3:]
-        self.q=unit(np.column_stack((s*v+c*u+np.cross(u,v),s*c-(u*v).sum(axis=1,keepdims=True))))
+        self.q=advance_rotation(self.q,mean,dt)
         self.rate=w
 
 
@@ -278,8 +322,17 @@ SCALES = np.array([70000, 1000, 1000, 90, 585, 750, 6, *([1.]*9)], dtype=np.floa
 
 
 def parameters():
-    path = Path(__file__).with_name("kerbal1_active.json")
-    return json.loads((path if path.exists() else path.with_name("kerbal1.json")).read_text())
+    with BASE_PARAMETERS.open(encoding="utf-8") as stream:
+        base = json.load(stream)
+    path = BASE_PARAMETERS.with_name("kerbal1_active.json")
+    active = json.loads(path.read_text(encoding="utf-8")) if path.exists() else base
+    return {**active, **base.get("physics_calibration", {})}
+
+
+def load_steering_models():
+    """Read the reusable steering baseline independently of physics overrides."""
+    with BASE_PARAMETERS.open(encoding="utf-8") as stream:
+        return json.load(stream).get("steering_models", {})
 
 
 class Task:

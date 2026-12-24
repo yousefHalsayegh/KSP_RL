@@ -44,6 +44,9 @@ class KSPEnvironment:
 		atmosphere_exit_bonus=5.0,
 		ascent_milestone_bonus=1.0,
 		shared_ascent=False,
+		rotation_penalty_seconds=20.0,
+		yaw_change_weight=0.015,
+		yaw_change_memory_seconds=1.5,
 	):
 
 		self.shared_ascent = shared_ascent
@@ -74,6 +77,11 @@ class KSPEnvironment:
 		self.confirmation_seconds = confirmation_seconds
 		self.rotation_weight = rotation_weight
 		self.angular_speed_scale = angular_speed_scale
+		self.rotation_penalty_seconds = rotation_penalty_seconds
+		self.yaw_change_weight = yaw_change_weight
+		self.yaw_change_memory_seconds = yaw_change_memory_seconds
+		self.previous_yaw_command = None
+		self.yaw_change_activity = 0.0
 
 		self.episode_start_ut = None
 		self.has_been_airborne = False
@@ -92,6 +100,7 @@ class KSPEnvironment:
 			"staging_reward_budget",
 			"altitude_reward_per_step",
 			"rotation_weight",
+			"yaw_change_weight",
 			"confirmation_seconds",
 			"saved_fuel_weight",
 			"atmosphere_exit_bonus",
@@ -103,7 +112,8 @@ class KSPEnvironment:
 			setattr(self, name, value)
 		if not math.isfinite(self.staging_cooldown_seconds) or not 0 < self.staging_cooldown_seconds <= 3.0:
 			raise ValueError("staging_cooldown_seconds must be positive and at most 3 seconds.")
-		for name in ("episode_seconds", "angular_speed_scale", "altitude_step_m"):
+		for name in ("episode_seconds", "angular_speed_scale", "altitude_step_m",
+		             "rotation_penalty_seconds", "yaw_change_memory_seconds"):
 			value = float(getattr(self, name))
 			if not math.isfinite(value) or value <= 0:
 				raise ValueError(f"{name} must be finite and positive.")
@@ -148,6 +158,7 @@ class KSPEnvironment:
 			"fuel_penalty_mode": "propellant_discarded_by_staging_only",
 			"staging_reward_mode": "confirmed_ignition_or_empty_separation_with_flight_progress",
 			"empty_tank_fraction_tolerance": 1e-4,
+			"parachute_end_reason": "returned_to_surface",
 			**{
 				name: getattr(self, name)
 				for name in (
@@ -164,6 +175,9 @@ class KSPEnvironment:
 					"altitude_reward_per_step",
 					"rotation_weight",
 					"angular_speed_scale",
+					"rotation_penalty_seconds",
+					"yaw_change_weight",
+					"yaw_change_memory_seconds",
 					"stationary_timeout",
 					"stationary_speed",
 				)
@@ -379,7 +393,7 @@ class KSPEnvironment:
 			if self.client.vessel_exists():
 				raise
 			return self.end_failed_episode("spacecraft_destroyed")
-		reward = self.calculate_reward(observation, staging_reward, wasted_mass)
+		reward = self.calculate_reward(observation, staging_reward, wasted_mass, yaw_command=yaw)
 		terminated, truncated, info = self.check_episode_end(observation)
 		if self.ascent_goal is not None:
 			if observation["altitude"] >= self.ascent_goal:
@@ -466,7 +480,7 @@ class KSPEnvironment:
 			"atmosphere_exit_reward": atmosphere_exit_reward,
 		}
 
-	def calculate_reward(self, observation, staging_reward=0.0, wasted_propellant_mass=0.0):
+	def calculate_reward(self, observation, staging_reward=0.0, wasted_propellant_mass=0.0, *, yaw_command=None):
 		dt = float(observation["dt"])
 		if not math.isfinite(dt) or dt < 0:
 			raise ValueError("Received invalid elapsed game time.")
@@ -479,7 +493,17 @@ class KSPEnvironment:
 
 		rotation_severity = min(angular_speed_squared / self.angular_speed_scale**2, 1.0)
 
-		rotation_penalty = self.rotation_weight * rotation_severity * dt / self.episode_seconds
+		rotation_penalty = self.rotation_weight * rotation_severity * dt / self.rotation_penalty_seconds
+
+		yaw_command = float(observation["yaw_input"]) if yaw_command is None else yaw_command
+		self.yaw_change_activity *= math.exp(-dt / self.yaw_change_memory_seconds)
+		if self.previous_yaw_command is not None:
+			change = abs(yaw_command - self.previous_yaw_command)
+			self.yaw_change_activity += max(0.0, change - 0.03)
+		self.previous_yaw_command = yaw_command
+		# Small corrections get a deadband. Changes close together accumulate.
+		yaw_severity = min(1.0, max(0.0, self.yaw_change_activity - 0.5))
+		yaw_change_penalty = self.yaw_change_weight * yaw_severity * dt
 
 		self.reward_components = {
 			**task_rewards,
@@ -487,18 +511,28 @@ class KSPEnvironment:
 			"time_penalty": time_penalty,
 			"staging_reward": staging_reward,
 			"rotation_penalty": rotation_penalty,
+			"yaw_change_penalty": yaw_change_penalty,
 			"outcome_reward": 0.0,
 			"saved_fuel_reward": 0.0,
 		}
 
 		self.previous_observation = observation.copy()
-		return sum(task_rewards.values()) - fuel_penalty - time_penalty + staging_reward - rotation_penalty
+		return sum(task_rewards.values()) - fuel_penalty - time_penalty + staging_reward - rotation_penalty - yaw_change_penalty
 
 	def check_episode_end(self, observation):
 		self._validate_task()
 		if self.task == "orbit":
 			return self.check_orbit_episode_end(observation)
 		raise NotImplementedError(f"Ending conditions are undefined for task: {self.task}")
+
+	def has_open_parachute(self, observation):
+		if "parachute_deployed" in observation:
+			return bool(observation["parachute_deployed"])
+		try:
+			return any(chute.state.name in ("semi_deployed", "deployed")
+			           for chute in self.client.vessel.parts.parachutes)
+		except self.client.conn.krpc.ObjectDestroyedException:
+			return False
 
 	def check_orbit_episode_end(self, observation):
 		situations = self.client.sc.VesselSituation
@@ -546,6 +580,8 @@ class KSPEnvironment:
 			self.surface_valid_since = ut
 
 		returned_to_surface = self.surface_valid_since is not None and ut >= self.surface_valid_since + self.confirmation_seconds
+		if not success and not returned_to_surface and self.has_been_airborne and observation["vertical_speed"] < 0.0:
+			returned_to_surface = self.has_open_parachute(observation)
 		surface_confirmation_pending = self.surface_valid_since is not None and not returned_to_surface
 		timed_out = self.stationary_since is not None and ut >= self.stationary_since + self.stationary_timeout and not surface_confirmation_pending
 		terminated = success or returned_to_surface or timed_out
@@ -587,6 +623,8 @@ class KSPEnvironment:
 		self.orbit_valid_since = None
 		self.surface_valid_since = None
 		self.stationary_since = None
+		self.previous_yaw_command = None
+		self.yaw_change_activity = 0.0
 
 		self.initial_propellant_mass = self.propellant_mass(observation)
 		if metadata is not None:
@@ -598,6 +636,8 @@ class KSPEnvironment:
 			ut = float(observation["ut"])
 			self.episode_start_ut = ut - metadata["mission_elapsed"]
 			self.has_been_airborne = True
+			self.previous_yaw_command = metadata.get("previous_yaw_command")
+			self.yaw_change_activity = metadata.get("yaw_change_activity", 0.0)
 
 			remaining = metadata["cooldown_remaining"]
 			if remaining > 0:
@@ -730,6 +770,7 @@ class KSPEnvironment:
 			"ascent_milestone_reward": 0.0,
 			"atmosphere_exit_reward": 0.0,
 			"rotation_penalty": 0.0,
+			"yaw_change_penalty": 0.0,
 			"staging_reward": staging_reward,
 			"outcome_reward": outcome_reward,
 		}
@@ -766,6 +807,8 @@ class KSPEnvironment:
 		ut = float(observation["ut"])
 		vessel = self.client.vessel
 		metadata = {name: getattr(self, name) for name in self._CHECKPOINT_FIELDS}
+		metadata["previous_yaw_command"] = self.previous_yaw_command
+		metadata["yaw_change_activity"] = self.yaw_change_activity
 		metadata["resource_scales"] = dict(self.resource_scales)
 		metadata["rewarded_stages"] = sorted(self.rewarded_stages)
 		metadata["cooldown_remaining"] = self.staging_cooldown_remaining(ut)

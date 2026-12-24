@@ -15,6 +15,7 @@ from agent import PPOAgent
 from client import CheckpointMismatch, KSPClient
 from curriculum import AltitudeCurriculum
 from environment import KSPEnvironment
+from flight_sim.simulator import load_steering_models
 
 
 def restore_training_state(agent, checkpoint, observation_names, expand_observations=False):
@@ -195,7 +196,7 @@ def collect_rollout(agent, workers, executor, steps, on_step=None, *, worker_tim
 			worker = workers[i]
 			request = request_dir / f"restart-worker-{worker['index']}.request"
 			manual = scan and request.is_file()
-			if (not manual and (future.done() or now < deadline)):
+			if not manual and (future.done() or now < deadline):
 				continue
 			if worker.get("process") is None:
 				raise RuntimeError(f"Worker {worker['index']} needs a restart but --reuse-games supplied no owned process. Launch under trainer supervision for automatic restart.")
@@ -207,7 +208,7 @@ def collect_rollout(agent, workers, executor, steps, on_step=None, *, worker_tim
 			worker = workers[i]
 			offline.add(i)
 			worker["offline"] = True
-			tqdm.write(f"Worker {worker['index']} offline: {operation} restart requested (manual={manual}, elapsed={now-deadline+worker_timeout:.1f}s) at slot {t+1}/{steps}")
+			tqdm.write(f"Worker {worker['index']} offline: {operation} restart requested (manual={manual}, elapsed={now - deadline + worker_timeout:.1f}s) at slot {t + 1}/{steps}")
 			process = worker.get("process")
 			if process is not None and process.poll() is None:
 				process.terminate()
@@ -305,10 +306,13 @@ def prepare_sim_update(agent, rollout, gamma, gae_lambda):
 		delta = rewards[i] + gamma * rollout["next_values"][i] * ~term[i] - values[i]
 		tail = delta + gamma * gae_lambda * ~(term[i] | trunc[i]) * tail
 		advantages[i] = tail
-	return dict(states=rollout["states"].reshape(-1, agent.observation_size),
-	            raw_actions=rollout["raw_actions"].reshape(-1, agent.log_std.numel()),
-	            old_log_probabilities=rollout["old_log_probabilities"].ravel(),
-	            advantages=advantages.ravel(), returns=(advantages+values).ravel())
+	return dict(
+		states=rollout["states"].reshape(-1, agent.observation_size),
+		raw_actions=rollout["raw_actions"].reshape(-1, agent.log_std.numel()),
+		old_log_probabilities=rollout["old_log_probabilities"].ravel(),
+		advantages=advantages.ravel(),
+		returns=(advantages + values).ravel(),
+	)
 
 
 def save_checkpoint(path, agent, env, args, counters, wandb_metadata, curriculum):
@@ -384,7 +388,7 @@ def train(args, workers, relaunch=None):
 	level = hybrid_state["level"] if hybrid_state else 0
 	block = hybrid_state["block"] if hybrid_state else 0
 	block_successes = hybrid_state["successes"] if hybrid_state else 0
-	models = hybrid_state["models"] if hybrid_state else {}
+	models = hybrid_state["models"] if hybrid_state else (load_steering_models() if hybrid else {})
 	simulation = None
 	calibration_root = path.with_suffix("") / "live_calibration"
 	calibration_dir = calibration_root / f"block-{block:04d}" if hybrid else calibration_root
@@ -397,9 +401,22 @@ def train(args, workers, relaunch=None):
 		temporary = calibration_dir / f"worker-{index}.tmp"
 		observation = info.get("telemetry", {})
 		if not info.get("telemetry_stale", False):
-			fields = ("stage", "dt", "ut", "rotation", "angular_velocity", "altitude",
-			          "vertical_speed", "horizontal_speed", "dynamic_pressure", "thrust",
-			          "mass", "liquid_fuel", "oxidizer", "solid_fuel")
+			fields = (
+				"stage",
+				"dt",
+				"ut",
+				"rotation",
+				"angular_velocity",
+				"altitude",
+				"vertical_speed",
+				"horizontal_speed",
+				"dynamic_pressure",
+				"thrust",
+				"mass",
+				"liquid_fuel",
+				"oxidizer",
+				"solid_fuel",
+			)
 			if all(name in observation for name in fields):
 				row = {name: observation[name] for name in fields}
 				row["action"] = np.asarray(worker["calibration_action"]).tolist()
@@ -442,8 +459,7 @@ def train(args, workers, relaunch=None):
 				client = KSPClient(connection=worker["connection"], recovery_save="kerbal1_pad")
 				print(f"[startup] Worker {worker['index']}: bound in {time.monotonic() - started:.1f}s", flush=True)
 				worker["client"] = client
-			worker["env"] = KSPEnvironment(client, task="orbit", episode_seconds=args.episode_seconds,
-			                               shared_ascent=hybrid)
+			worker["env"] = KSPEnvironment(client, task="orbit", episode_seconds=args.episode_seconds, shared_ascent=hybrid)
 			if hybrid and level < len(milestones):
 				worker["env"].ascent_goal = milestones[level]
 			worker["state"] = reset_worker(worker)
@@ -457,11 +473,7 @@ def train(args, workers, relaunch=None):
 		args.environment = env.reward_configuration()
 		if hybrid:
 			pad = env.previous_observation.copy()
-			pad["capsule_monopropellant"] = sum(
-				part.resources.amount("MonoPropellant")
-				for part in env.client.vessel.parts.all
-				if part.decouple_stage < 1 and "MonoPropellant" in part.resources.names
-			)
+			pad["capsule_monopropellant"] = sum(part.resources.amount("MonoPropellant") for part in env.client.vessel.parts.all if part.decouple_stage < 1 and "MonoPropellant" in part.resources.names)
 		for worker in workers:
 			if worker["env"].observation_names != env.observation_names:
 				raise ValueError("Workers have different observation layouts.")
@@ -527,20 +539,37 @@ def train(args, workers, relaunch=None):
 					if successes:
 						phase = "live"
 						simulation = None
-					save_checkpoint(path, agent, env, args, {
-						"total_steps": total_steps, "completed_updates": update_index + 1,
-						"episode_count": episode_count, "successful_episodes": successful_episodes,
-						"elapsed_seconds": time.monotonic()-training_start, "calibration_count": calibration_count,
-						"hybrid": dict(phase=phase, level=level, block=block, successes=block_successes, models=models),
-					}, wandb_metadata, curriculum)
+					save_checkpoint(
+						path,
+						agent,
+						env,
+						args,
+						{
+							"total_steps": total_steps,
+							"completed_updates": update_index + 1,
+							"episode_count": episode_count,
+							"successful_episodes": successful_episodes,
+							"elapsed_seconds": time.monotonic() - training_start,
+							"calibration_count": calibration_count,
+							"hybrid": dict(phase=phase, level=level, block=block, successes=block_successes, models=models),
+						},
+						wandb_metadata,
+						curriculum,
+					)
 					if run is not None:
-						run.log({"train/environment_steps": total_steps, "sim/goal_m": milestones[level],
-						         "sim/finished": finished, "sim/successes": successes,
-						         "sim/reward_mean": float(rollout["rewards"].mean()),
-						         **{f"sim/reward/{k}": -v if k.endswith("_penalty") else v for k,v in components.items()},
-						         **{f"sim/ppo/{k}": v for k,v in metrics.items() if v is not None}},
-						        step=total_steps+wandb_offset)
-					tqdm.write(f"Sim update {update_index+1}: {successes}/{finished} flights reached {milestones[level]} m")
+						run.log(
+							{
+								"train/environment_steps": total_steps,
+								"sim/goal_m": milestones[level],
+								"sim/finished": finished,
+								"sim/successes": successes,
+								"sim/reward_mean": float(rollout["rewards"].mean()),
+								**{f"sim/reward/{k}": -v if k.endswith("_penalty") else v for k, v in components.items()},
+								**{f"sim/ppo/{k}": v for k, v in metrics.items() if v is not None},
+							},
+							step=total_steps + wandb_offset,
+						)
+					tqdm.write(f"Sim update {update_index + 1}: {successes}/{finished} flights reached {milestones[level]} m")
 					del rollout, batch
 					continue
 				for slot, old in enumerate(registry):
@@ -594,8 +623,9 @@ def train(args, workers, relaunch=None):
 						run.log(log, step=total_steps + wandb_offset)
 					progress.update(len(rewards))
 
-				rollout = collect_rollout(agent, workers, executor, args.rollout_steps, on_step, worker_timeout=args.worker_timeout,
-				                          on_transition=capture_transition if calibration_count < calibration_limit else None)
+				rollout = collect_rollout(
+					agent, workers, executor, args.rollout_steps, on_step, worker_timeout=args.worker_timeout, on_transition=capture_transition if calibration_count < calibration_limit else None
+				)
 				workers = [worker for worker in workers if not worker.get("offline")]
 				if rollout is None:
 					continue
@@ -617,14 +647,15 @@ def train(args, workers, relaunch=None):
 
 						report = fit_live_flights(calibration_dir, models)
 						(calibration_dir / "steering_fit.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-						models.update({str(stage): result["model"] for stage,result in report.items()
-						               if result["accepted"]})
+						models.update({str(stage): result["model"] for stage, result in report.items() if result["accepted"]})
 						goal = milestones[level]
 						passed = phase == "live" and 5 * block_successes >= 4 * calibration_limit
-						phase_report = {"ksp/milestone_m": goal, "ksp/milestone_success_rate": block_successes/calibration_limit,
-						                "ksp/milestone_passed": int(passed),
-						                **{f"calibration/stage_{stage}_accepted": int(item["accepted"])
-						                   for stage,item in report.items()}}
+						phase_report = {
+							"ksp/milestone_m": goal,
+							"ksp/milestone_success_rate": block_successes / calibration_limit,
+							"ksp/milestone_passed": int(passed),
+							**{f"calibration/stage_{stage}_accepted": int(item["accepted"]) for stage, item in report.items()},
+						}
 						tqdm.write(f"{phase}: {block_successes}/{calibration_limit} KSP flights reached {goal} m")
 						if passed:
 							level += 1
@@ -636,7 +667,7 @@ def train(args, workers, relaunch=None):
 						calibration_dir = calibration_root / f"block-{block:04d}"
 						calibration_dir.mkdir(parents=True, exist_ok=True)
 						for worker in workers:
-							worker["env"].ascent_goal = milestones[min(level, len(milestones)-1)]
+							worker["env"].ascent_goal = milestones[min(level, len(milestones) - 1)]
 							worker["needs_hybrid_reset"] = True
 					save_checkpoint(
 						path,
@@ -651,8 +682,7 @@ def train(args, workers, relaunch=None):
 							"elapsed_seconds": time.monotonic() - training_start,
 							"worker_count": len(workers),
 							"calibration_count": calibration_count,
-							**({"hybrid": dict(phase=phase, level=level, block=block,
-							                   successes=block_successes, models=models)} if hybrid else {}),
+							**({"hybrid": dict(phase=phase, level=level, block=block, successes=block_successes, models=models)} if hybrid else {}),
 						},
 						wandb_metadata,
 						curriculum,
@@ -682,11 +712,10 @@ def train(args, workers, relaunch=None):
 						report_path = calibration_dir / "steering_fit.json"
 						report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
 						if run is not None:
-							run.log({
-								"calibration/completed_flights": calibration_count,
-								**{f"calibration/stage_{stage}_accepted": int(result["accepted"])
-								   for stage, result in report.items()},
-							}, step=total_steps + wandb_offset + 1)
+							run.log(
+								{"calibration/completed_flights": calibration_count, **{f"calibration/stage_{stage}_accepted": int(result["accepted"]) for stage, result in report.items()}},
+								step=total_steps + wandb_offset + 1,
+							)
 						tqdm.write(f"Live calibration complete: {calibration_count} flights; {report_path}")
 						break
 					tqdm.write(f"Update {update_index + 1}: samples={samples_per_update} | collection={collection_seconds:.1f}s | update={update_seconds:.2f}s")

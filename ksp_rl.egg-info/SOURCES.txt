@@ -2,9 +2,17 @@ agent.py
 client.py
 curriculum.py
 environment.py
+inference.py
 main.py
 pyproject.toml
 training.py
+flight_sim/__init__.py
+flight_sim/collect_flights.py
+flight_sim/live_calibration.py
+flight_sim/manual_response.py
+flight_sim/scripted_sweep.py
+flight_sim/shared_rollout.py
+flight_sim/simulator.py
 ksp_rl.egg-info/PKG-INFO
 ksp_rl.egg-info/SOURCES.txt
 ksp_rl.egg-info/dependency_links.txt

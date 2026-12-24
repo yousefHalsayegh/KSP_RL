@@ -179,8 +179,8 @@ def record_sim_flight(agent, simulation, args, path, seed):
 			state = states[0]
 
 
-def evaluate_frozen_policy(agent, env, client, args, folder, checkpoint_path, make_sim, *, ffmpeg=None, window_handle=None):
-	"""Run a fresh sim and KSP flight per seed. Return one set of metrics for the caller's W&B row."""
+def evaluate_frozen_policy(agent, env, client, args, folder, checkpoint_path, make_sim, *, ffmpeg=None, window_handle=None, on_pair=None):
+	"""Report each completed pair and return the aggregate for the training log."""
 	folder.mkdir(parents=True, exist_ok=True)
 	goal = env.ascent_goal
 	pairs = []
@@ -203,6 +203,8 @@ def evaluate_frozen_policy(agent, env, client, args, folder, checkpoint_path, ma
 			pairs.append(pair)
 			print(f"Pair {number} | KSP {pair['ksp_peak_m']:.0f} m | sim {pair['sim_peak_m']:.0f} m | sim minus KSP {pair['peak_bias_m']:+.0f} m", flush=True)
 			(folder / "comparison.json").write_text(json.dumps(pairs, indent=2), encoding="utf-8")
+			if on_pair is not None:
+				on_pair(number, pair)
 	finally:
 		agent.train(was_training)
 		try:
@@ -451,7 +453,7 @@ def record_flight(agent, env, client, args, path, number, checkpoint_path, ffmpe
 			raise
 
 
-def run_inference(args, worker, *, find_window=None, make_sim=None):
+def run_inference(args, worker, *, find_window=None, make_sim=None, on_pair=None):
 	if args.headless and args.inference_recorder != "none":
 		raise ValueError("Video capture requires a visible KSP window. Omit --headless.")
 	if args.inference_fps <= 0:
@@ -553,7 +555,7 @@ def run_inference(args, worker, *, find_window=None, make_sim=None):
 			if args.inference_recorder == "nvidia":
 				input("Focus KSP, start NVIDIA recording with Alt+F9, then return here and press Enter. ")
 			try:
-				metrics = evaluate_frozen_policy(agent, env, client, args, folder, checkpoint_path, make_sim, ffmpeg=ffmpeg, window_handle=window_handle)
+				metrics = evaluate_frozen_policy(agent, env, client, args, folder, checkpoint_path, make_sim, ffmpeg=ffmpeg, window_handle=window_handle, on_pair=on_pair)
 			finally:
 				if args.inference_recorder == "nvidia":
 					print("Focus KSP and press Alt+F9 to stop recording.", flush=True)

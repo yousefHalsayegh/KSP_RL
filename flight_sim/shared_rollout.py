@@ -5,7 +5,7 @@ import numpy as np
 import torch
 
 from environment import KSPEnvironment
-from .simulator import Attitude, KerbalSim, parameters, rotate
+from .simulator import Attitude, KerbalSim, load_steering_models, parameters, rotate
 
 
 class Propellant:
@@ -73,11 +73,16 @@ class SimClient:
 
 
 class SharedSim:
-    def __init__(self, count, pad, models, goal, episode_seconds):
+    def __init__(self, count, pad, models, goal, episode_seconds, *, control_dt=None):
         self.pad = pad
         self.goal = goal
         self.count = count
+        if models is None:
+            models = load_steering_models()
         p = parameters()
+        stage5 = models.get("5", models.get(5))
+        if stage5 is not None:
+            p = {**p, **stage5.get("physics_calibration", {})}
         self.sim = KerbalSim(count, params=p, ground=p["pad_altitude"])
         if abs(float(self.sim.mass[0]) - pad["mass"]) > 2 or pad["stage"] != 6:
             raise ValueError("Hybrid simulation requires the calibrated Kerbal 1 pad craft.")
@@ -86,10 +91,33 @@ class SharedSim:
         east = np.asarray(pad["velocity"]) - np.dot(pad["velocity"], up) * up
         east /= np.linalg.norm(east)
         frame = [up.tolist(), np.cross(east, up).tolist(), east.tolist()]
+        stage_models = [models.get(str(stage), models.get(stage, models.get("5", models.get(5))))
+                        for stage in range(7)]
+        if stage_models[5] is None:
+            raise ValueError("SharedSim requires a stage-5 steering model from the checkpoint or kerbal1.json.")
         self.response = {
-            name: np.asarray([models.get(str(stage), models["5"])[name] for stage in range(7)])
+            name: np.asarray([model[name] for model in stage_models])
             for name in ("gain", "damping", "bias")
         }
+        self.response["aero_gain"] = np.asarray([model.get("aero_gain", [0., 0., 0.])
+                                                  for model in stage_models])
+        if any("throttle_gain" in model for model in stage_models):
+            self.response["throttle_gain"] = np.asarray([
+                model.get("throttle_gain", np.zeros((3, 3))) for model in stage_models
+            ])
+        self.response["aero_rate_damping"] = np.asarray([
+            model.get("aero_rate_damping", [0., 0., 0.]) for model in stage_models
+        ])
+        self.use_aero = bool(np.any(self.response["aero_gain"]) or np.any(self.response["aero_rate_damping"]))
+        self.control_dt = float(stage_models[5].get("control_dt", .2) if control_dt is None else control_dt)
+        if not np.isfinite(self.control_dt) or self.control_dt <= 0:
+            raise ValueError("SharedSim control interval must be finite and positive.")
+        self.calibration_versions = {
+            stage: stage_models[stage].get("calibration_id", "legacy") for stage in (5, 4, 2)
+        }
+        print(f"[sim] steering models {self.calibration_versions} | control interval {self.control_dt:.3f}s"
+              f" | physics {p.get('physics_calibration_id', 'legacy')}",
+              flush=True)
         self.attitude = Attitude(count, {"pad_rotation": pad["rotation"], "frame": frame, "rate_scale": 1.})
         self.age = np.zeros(count)
         self.throttle = np.zeros(count)
@@ -123,7 +151,7 @@ class SharedSim:
         for i in range(self.count):
             row = {name: array[i].item() for name, array in values.items()}
             stage = s.stage[i]
-            row.update(ut=self.age[i], dt=.2, rotation=self.attitude.q[i].copy(), angular_velocity=rates[i],
+            row.update(ut=self.age[i], dt=self.control_dt, rotation=self.attitude.q[i].copy(), angular_velocity=rates[i],
                        available_thrust=available[i], throttle=self.throttle[i], pitch_input=self.controls[i,0],
                        yaw_input=self.controls[i,1], roll_input=self.controls[i,2],
                        electric_charge=self.pad["electric_charge"],
@@ -144,11 +172,15 @@ class SharedSim:
         self.controls[:] = actions[:,1:4]
         for name, values in self.response.items():
             self.attitude.model[name] = values[s.stage]
-        for _ in range(2):
-            self.attitude.advance(self.controls,s.stage<6,.1)
-            s.manual_direction = self.attitude.axes()[0]
-            s.step(self.throttle,s.pitch,.1)
-        self.age += .2
+        substeps = max(1, int(np.ceil(self.control_dt / .1 - 1e-8)))
+        dt = self.control_dt / substeps
+        for _ in range(substeps):
+            velocity = s.surface_velocity() if self.use_aero else None
+            pressure = s.dynamic_pressure(np.linalg.norm(velocity, axis=-1)) if self.use_aero else None
+            self.attitude.advance(self.controls, s.stage < 6, dt, velocity, pressure, self.throttle)
+            s.set_steering(self.attitude, self.controls)
+            s.step(self.throttle,s.pitch,dt)
+        self.age += self.control_dt
         rows = self.observations(s.engine_thrust)
         transitions = []
         for i,(env,row,action) in enumerate(zip(self.envs,rows,actions)):

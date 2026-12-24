@@ -19,8 +19,8 @@ tracking = ["wandb>=0.17,<1"]
 dev = ["ruff>=0.9,<1"]
 
 [tool.setuptools]
-packages = []
-py-modules = ["main", "client", "environment", "agent", "training", "curriculum"]
+packages = ["flight_sim"]
+py-modules = ["main", "client", "environment", "agent", "training", "curriculum", "inference"]
 include-package-data = false
 
 [project.scripts]

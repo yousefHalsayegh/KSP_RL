@@ -2,5 +2,7 @@ agent
 client
 curriculum
 environment
+flight_sim
+inference
 main
 training
